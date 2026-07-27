@@ -1,0 +1,65 @@
+data:
+  dataset_name: cstnet_tls_1.3
+  root_path: ./data
+  config_path: ./configs/fields_embedding.yaml
+  enabled_layers: [ip, tcp, tls]
+  use_ip_address: false
+  use_mac_address: false
+  use_port: false
+  drop_field_names: [tls.handshake.extensions_server_name]
+
+model:
+  teacher_hidden_dim: 128
+  student_hidden_dim: 32
+  num_heads: 4
+  dropout_rate: 0.1
+
+training:
+  stage_a_epochs: 100
+  stage_b_epochs: 100
+  stage_a_lr: 0.001
+  stage_b_lr: 0.0005
+  temperature: 0.2
+  lambda_inst: 1.0
+  lambda_layer: 0.2
+  mask_ratio: 0.3
+  enable_sink_edge_drop: true
+  sink_drop_prob: 0.1
+  enable_flow_centric_batching: true
+  flow_micro_packets_per_flow: 32
+  flow_macro_flows_per_batch: 32
+
+compression:
+  topk_per_expert: 10
+  plusk_backbone_ancestors: true
+  lite_phase_mode: joint_kd
+  lite_joint_d_lite_values: [20]
+  lite_joint_lambda_emb_values: [0.05]
+  lite_joint_l1_epochs: 3
+  lite_joint_l2_epochs: 100
+  lite_joint_kd_alpha: 0.2
+  lite_joint_kd_temperature: 2.0
+  fixed_lite_d_lite: 20
+  fixed_lite_lambda_emb: 0.05
+
+sparse:
+  sparse_mask_mode: presence_mask
+  sparse_dispatch_mode: grouped
+  sparse_renormalize_weights: false
+  sparse_always_keep_experts: [ip, tcp_core]
+
+runtime:
+  output_root: ./outputs
+  batch_size: 1024
+  num_workers: 2
+  persistent_workers: true
+  prefetch_factor: 2
+  seed: 42
+
+artifacts:
+  resume_run_dir: null
+  phase0_full_ckpt_path: null
+  phase0_full_stage_a_ckpt_path: null
+  phase0_ngi_csv_path: null
+  phase2_ptgd_spec_path: null
+  phase3_distilled_ckpt_path: null

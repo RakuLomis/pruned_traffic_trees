@@ -1,0 +1,18 @@
+# Python bytecode and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.worktrees/
+.superpowers/
+
+# Local datasets, checkpoints and experiment outputs
+data/
+outputs/
+*.ckpt
+*.pt
+*.pth
+
+# Local editor and environment files
+.history/
+.vscode/
+.env
