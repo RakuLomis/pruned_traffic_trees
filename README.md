@@ -1,4 +1,4 @@
-# Sparse Protocol Tree Transformer
+# Pruned Traffic Trees
 
 This repository contains the model-facing implementation of Sparse PTT. It
 maps packet-level protocol fields to protocol-tree graph experts, aggregates
