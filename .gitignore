@@ -1,18 +1,30 @@
-# Python bytecode and test caches
+# Python bytecode & test caches
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
-.worktrees/
-.superpowers/
 
-# Local datasets, checkpoints and experiment outputs
-data/
-outputs/
+# Local datasets, caches, checkpoints, and experiment outputs
+/data/
+/outputs/
+/artifacts/
+*.csv
+*.csv.gz
+*.pcap
+*.pcapng
+*.npz
 *.ckpt
 *.pt
 *.pth
 
-# Local editor and environment files
+# Keep static protocol schema YAML configs tracked under Data/ and configs/
+!/Data/
+!/Data/*.yaml
+!/configs/
+!/configs/*.yaml
+
+# Editor & local environment files
 .history/
 .vscode/
+.idea/
 .env

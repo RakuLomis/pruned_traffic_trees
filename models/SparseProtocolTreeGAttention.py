@@ -28,6 +28,7 @@ class SparseHierarchicalMoE(HierarchicalMoE):
         always_keep_experts: Optional[List[str]] = None,
         presence_mask_enabled: Optional[bool] = None,
         actual_skip_enabled: Optional[bool] = None,
+        collect_runtime_stats: bool = True,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -46,6 +47,7 @@ class SparseHierarchicalMoE(HierarchicalMoE):
             else bool(presence_mask_enabled)
         )
         self.actual_skip_enabled = True if actual_skip_enabled is None else bool(actual_skip_enabled)
+        self.collect_runtime_stats = bool(collect_runtime_stats)
         self._latest_sparse_stats: Dict[str, Any] = {}
 
     def _infer_batch_size(self, batch_dict: Dict[str, Any], presence_mask: Optional[torch.Tensor]) -> int:
@@ -97,6 +99,7 @@ class SparseHierarchicalMoE(HierarchicalMoE):
         batch_dict: Dict[str, Any],
         return_packet_repr: bool = False,
         return_expert_embeddings: bool = False,
+        return_moe_details: bool = False,
     ):
         device = next(self.parameters()).device
         raw_presence = self._presence_mask_for_model(batch_dict, device)
@@ -130,9 +133,21 @@ class SparseHierarchicalMoE(HierarchicalMoE):
         skipped_sample_counts: Dict[str, int] = {}
 
         for expert_idx, name in enumerate(self.gnn_expert_names):
-            active_idx = torch.nonzero(presence_mask[:, expert_idx] > 0.0, as_tuple=False).view(-1)
+            expert_data = batch_dict.get(name)
+            compact_idx = getattr(expert_data, "original_graph_indices", None)
+            if compact_idx is not None:
+                active_idx = compact_idx.to(device=device, dtype=torch.long).view(-1)
+            else:
+                active_idx = torch.nonzero(
+                    presence_mask[:, expert_idx] > 0.0,
+                    as_tuple=False,
+                ).view(-1)
             active_sample_counts[name] = int(active_idx.numel())
-            if not self.actual_skip_enabled:
+            if compact_idx is not None and not self.actual_skip_enabled:
+                raise ValueError("compact grouped dispatch requires actual_skip_enabled=True")
+            if compact_idx is not None:
+                run_idx = active_idx
+            elif not self.actual_skip_enabled:
                 run_idx = torch.arange(batch_size, device=device)
             elif self.sparse_dispatch_mode == "grouped":
                 run_idx = active_idx
@@ -142,7 +157,12 @@ class SparseHierarchicalMoE(HierarchicalMoE):
                 run_idx = active_idx
 
             if run_idx.numel() > 0 and name in batch_dict:
-                if run_idx.numel() < batch_size:
+                if compact_idx is not None:
+                    sub_data = expert_data
+                    sub_embedding, gate = self.experts[name](sub_data)
+                    embedding = self._zero_embedding(batch_size, device)
+                    embedding.index_copy_(0, run_idx, sub_embedding)
+                elif run_idx.numel() < batch_size:
                     num_nodes_per_graph = len(self.experts[name].node_fields)
                     sub_data = select_fixed_size_graphs(
                         batch_dict[name],
@@ -222,8 +242,9 @@ class SparseHierarchicalMoE(HierarchicalMoE):
         weighted_sum = torch.sum(stacked * expert_weights.unsqueeze(-1), dim=1)
         logits = self.aggregator(weighted_sum)
 
-        active_counts = presence_mask.sum(dim=1).detach()
-        self._latest_sparse_stats = {
+        if self.collect_runtime_stats:
+            active_counts = presence_mask.sum(dim=1).detach()
+            self._latest_sparse_stats = {
             "executed_experts": executed_experts,
             "skipped_experts": skipped_experts,
             "num_experts_total": int(len(self.gnn_expert_names)),
@@ -245,14 +266,41 @@ class SparseHierarchicalMoE(HierarchicalMoE):
                 name: float(count / max(1, batch_size))
                 for name, count in active_sample_counts.items()
             },
-        }
+            }
+        else:
+            self._latest_sparse_stats = {
+                "collection_disabled": True,
+                "sparse_mask_mode": self.sparse_mask_mode,
+                "sparse_dispatch_mode": self.sparse_dispatch_mode,
+            }
 
+        moe_details = None
+        if return_moe_details:
+            ordered_names = list(self.gnn_expert_names)
+            if self.use_flow_features:
+                ordered_names.append("Flow_Features_Block")
+            moe_details = {
+                "expert_names": ordered_names,
+                "expert_embeddings": expert_embedding_dict,
+                "expert_weights": expert_weights,
+                "total_sparse_mask": total_sparse_mask,
+                "weighted_contributions": stacked * expert_weights.unsqueeze(-1),
+            }
+
+        if return_packet_repr and return_expert_embeddings and return_moe_details:
+            return logits, all_gates, weighted_sum, expert_embedding_dict, moe_details
         if return_packet_repr and return_expert_embeddings:
             return logits, all_gates, weighted_sum, expert_embedding_dict
+        if return_packet_repr and return_moe_details:
+            return logits, all_gates, weighted_sum, moe_details
         if return_packet_repr:
             return logits, all_gates, weighted_sum
+        if return_expert_embeddings and return_moe_details:
+            return logits, all_gates, expert_embedding_dict, moe_details
         if return_expert_embeddings:
             return logits, all_gates, expert_embedding_dict
+        if return_moe_details:
+            return logits, all_gates, moe_details
         return logits, all_gates
 
     def get_sparse_stats(self) -> Dict[str, Any]:

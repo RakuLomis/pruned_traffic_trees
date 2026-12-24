@@ -1,0 +1,228 @@
+schema_version: 1
+inventory_id: b63532c622d955863ca86628e0e45849f119de5cc770ee8b5570dcaefa940f37
+encoding: raw_hex
+
+# Column order is normative. Extractors and writers must not infer a header
+# from observed packets.
+columns:
+  - frame.number
+  - frame.time_epoch
+  - frame.len
+  - label
+  - capture.id
+  - eth.dst
+  - eth.dst.lg
+  - eth.dst.ig
+  - eth.src
+  - eth.src.lg
+  - eth.src.ig
+  - eth.type
+  - ip.version
+  - ip.hdr_len
+  - ip.dsfield
+  - ip.dsfield.dscp
+  - ip.dsfield.ecn
+  - ip.len
+  - ip.id
+  - ip.flags
+  - ip.flags.rb
+  - ip.flags.df
+  - ip.flags.mf
+  - ip.frag_offset
+  - ip.ttl
+  - ip.proto
+  - ip.checksum
+  - ip.src
+  - ip.dst
+  - tcp.srcport
+  - tcp.dstport
+  - tcp.stream
+  - tcp.seq
+  - tcp.seq_raw
+  - tcp.ack
+  - tcp.ack_raw
+  - tcp.hdr_len
+  - tcp.len
+  - tcp.pdu.size
+  - tcp.checksum
+  - tcp.urgent_pointer
+  - tcp.window_size
+  - tcp.window_size_value
+  - tcp.window_size_scalefactor
+  - tcp.flags
+  - tcp.flags.res
+  - tcp.flags.ae
+  - tcp.flags.cwr
+  - tcp.flags.ece
+  - tcp.flags.urg
+  - tcp.flags.syn
+  - tcp.flags.ack
+  - tcp.flags.fin
+  - tcp.flags.reset
+  - tcp.flags.push
+  - tcp.option_kind
+  - tcp.option_len
+  - tcp.options.mss
+  - tcp.options.mss_val
+  - tcp.options.wscale
+  - tcp.options.wscale.shift
+  - tcp.options.wscale.multiplier
+  - tcp.options.sack_perm
+  - tcp.options.sack_le
+  - tcp.options.sack_re
+  - tcp.options.timestamp
+  - tcp.options.timestamp.tsval
+  - tcp.options.timestamp.tsecr
+  - tcp.reassembled_segments
+  - udp.srcport
+  - udp.dstport
+  - udp.length
+  - tls.record.content_type
+  - tls.record.version
+  - tls.record.length
+  - tls.handshake.type
+  - tls.handshake.length
+  - flow.bytes_l3
+  - flow.l4_payload_len
+  - quic.is_long_header
+  - quic.version
+  - quic.packet_type
+  - vmess.marker
+
+types:
+  default: hex_integer
+  overrides:
+    frame.time_epoch: epoch_decimal
+    label: string
+    capture.id: string
+    eth.dst: mac_address
+    eth.src: mac_address
+    ip.src: ipv4_address
+    ip.dst: ipv4_address
+    tcp.option_kind: multi_hex_integer
+    tcp.option_len: multi_hex_integer
+    tcp.options.mss: hex_bytes
+    tcp.options.wscale: hex_bytes
+    tcp.options.sack_perm: hex_bytes
+    tcp.options.timestamp: hex_bytes
+    tcp.options.sack_le: multi_hex_integer
+    tcp.options.sack_re: multi_hex_integer
+    tcp.reassembled_segments: multi_hex_integer
+
+# The extractor keeps richer FieldStatus values internally. The training CSV
+# intentionally maps every non-present status to an empty cell; downstream
+# padding remains a separate concern.
+csv_status_values:
+  absent: null
+  not_applicable: null
+  malformed: null
+  unsupported: null
+
+capabilities:
+  tshark_fields:
+    default: exact
+    derived:
+      - capture.id
+      - flow.bytes_l3
+      - flow.l4_payload_len
+      - quic.is_long_header
+    unsupported:
+      - vmess.marker
+
+  native:
+    default: unsupported
+    exact:
+      - frame.number
+      - frame.time_epoch
+      - frame.len
+      - label
+      - eth.dst
+      - eth.src
+      - eth.type
+      - ip.version
+      - ip.hdr_len
+      - ip.len
+      - ip.id
+      - ip.ttl
+      - ip.proto
+      - ip.checksum
+      - ip.src
+      - ip.dst
+      - tcp.srcport
+      - tcp.dstport
+      - tcp.seq_raw
+      - tcp.ack_raw
+      - tcp.hdr_len
+      - tcp.len
+      - tcp.checksum
+      - tcp.urgent_pointer
+      - tcp.window_size_value
+      - tcp.flags
+      - tcp.option_kind
+      - tcp.option_len
+      - tcp.options.mss_val
+      - tcp.options.wscale.shift
+      - tcp.options.sack_le
+      - tcp.options.sack_re
+      - tcp.options.timestamp.tsval
+      - tcp.options.timestamp.tsecr
+      - udp.srcport
+      - udp.dstport
+      - udp.length
+      - quic.version
+      - quic.packet_type
+    derived:
+      - capture.id
+      - eth.dst.lg
+      - eth.dst.ig
+      - eth.src.lg
+      - eth.src.ig
+      - ip.dsfield
+      - ip.dsfield.dscp
+      - ip.dsfield.ecn
+      - ip.flags
+      - ip.flags.rb
+      - ip.flags.df
+      - ip.flags.mf
+      - ip.frag_offset
+      - tcp.flags.res
+      - tcp.flags.ae
+      - tcp.flags.cwr
+      - tcp.flags.ece
+      - tcp.flags.urg
+      - tcp.flags.syn
+      - tcp.flags.ack
+      - tcp.flags.fin
+      - tcp.flags.reset
+      - tcp.flags.push
+      - tcp.options.mss
+      - tcp.options.wscale
+      - tcp.options.wscale.multiplier
+      - tcp.options.sack_perm
+      - tcp.options.timestamp
+      - flow.bytes_l3
+      - flow.l4_payload_len
+      - quic.is_long_header
+    stateful:
+      - tcp.stream
+      - tcp.seq
+      - tcp.ack
+      - tcp.pdu.size
+      - tcp.window_size
+      - tcp.window_size_scalefactor
+      - tcp.reassembled_segments
+      - tls.record.content_type
+      - tls.record.version
+      - tls.record.length
+      - tls.handshake.type
+      - tls.handshake.length
+
+engine_sources:
+  tshark_fields:
+    flow.bytes_l3: ip.len
+    flow.l4_payload_len: tcp.len
+    quic.is_long_header: quic.header_form
+    quic.packet_type: quic.long.packet_type
+    tcp.ack: tcp.ack_raw
+    tcp.reassembled_segments: tcp.segment
+    tcp.seq: tcp.seq_raw

@@ -1,0 +1,169 @@
+schema_version: 1
+profile_id: U1-Conservative
+status: recommended_cross_dataset_baseline
+purpose: >-
+  One RTX 4060 Ti 16 GiB profile that can train CSTNET and CipherSpectrum
+  without concatenating the two SSL views or changing the legacy grouped
+  execution semantics.
+
+model:
+  view: D2
+  active_experts:
+    - ip
+    - tcp_core
+    - tcp_options
+    - tls_handshake
+    - tls_record
+  enable_virtual_sink: true
+  use_ip_address: false
+  use_mac_address: false
+  use_port: false
+  excluded_protocol_groups:
+    - tls_x509
+
+fields:
+  common_drop_fields:
+    - tls.handshake.extensions_server_name
+    - tls.x509af.version
+    - tls.x509af.algorithm.id
+    - tls.x509if.oid
+    - tls.x509sat.printableString
+    - tls.x509af.notBefore
+    - tls.x509af.notAfter
+    - tls.x509ce.KeyUsage.digitalSignature
+    - tls.x509ce.KeyUsage.keyCertSign
+    - tls.x509ce.KeyUsage.cRLSign
+  dataset_drop_fields:
+    cstnet_tls_1.3_tls_core_v2:
+      - ip.id
+    CipherSpectrum_tls_core_v2: []
+  note: >-
+    CipherSpectrum retains ip.id so its result remains comparable with the
+    existing formal baseline. Drop ip.id in both datasets for a future strict
+    cross-dataset feature-parity study.
+
+stage_a:
+  epochs: 100
+  selection_policy: fixed_last
+  ssl_objective:
+    mask_semantics: zero_legacy
+    temperature: 0.2
+    instance_weight: 1.0
+    layer_pairs:
+      - experts: [tcp_core, tls_record]
+        weight: 0.2
+        min_valid_flows: 2
+        presence_scope: independent_flow
+        loss_mode: flow_nt_xent
+        weight_schedule: constant
+        warmup_epochs: 1
+  warmup_epochs_self: 1
+  warmup_epochs_proj: 1
+  joint_distill_epochs: 1
+  training_precision: bf16
+  optimizer_impl: adamw
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  concat_ssl_views: false
+  concat_compact_dispatch: false
+  compact_grouped_dispatch: false
+
+stage_b:
+  epochs: 100
+  eval_every_n_epochs: 5
+  optimizer_impl: adamw
+  learning_rate: 0.0005
+  weight_decay: 0.0001
+  effective_flow_logit_aggregation: mean_logits
+
+data:
+  backend: npz
+  cache_policy: require
+  packet_selection_policy: first_n
+  dynamic_flow_working_set: true
+  target_packets_per_device_batch: 1024
+  target_effective_flows_per_update: 32
+  min_physical_flows_per_batch: 2
+  physical_flows_formula: max(2, min(32, floor(1024 / packets_per_flow)))
+  num_workers: 2
+  persistent_workers: true
+  prefetch_factor: 2
+
+runtime:
+  deterministic_algorithms: false
+  collect_sparse_runtime_stats: false
+  stage_a_empty_cache_every_n_epochs: 1
+  stage_a_checkpoint_every_n_epochs: 1
+  stage_a_keep_recent_checkpoints: 2
+  stage_a_telemetry_every_n_epochs: 5
+  stage_a_telemetry_batches_per_epoch: 1
+  stage_a_profile_warmup_steps: 50
+  stage_a_profile_measured_steps: 200
+  memory_guard:
+    enabled: true
+    reserved_limit_ratio: 0.80
+    allocated_limit_ratio: 0.70
+    growth_warmup_steps: 128
+    growth_window_steps: 256
+    max_allocated_growth_bytes: 268435456
+    max_reserved_growth_bytes: 1073741824
+    post_cleanup_reserved_limit_bytes: 1073741824
+  watchdog:
+    enabled: true
+    heartbeat_every_n_steps: 10
+
+datasets:
+  cstnet_tls_1.3_tls_core_v2:
+    root_path: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data
+    view_dir: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data\reports\cstnet_tls_1.3_tls_core_v2_ablation_views
+    ready_cache_fingerprint: a16ebc5bffad36083766f01a531dae3d6fc422d5298f2b91ffb133df27d6c1b2
+    validated_reference:
+      test_macro_f1_mean: 0.8839364449
+      stage_a_steps_per_second_mean: 4.9368774542
+      stage_a_peak_reserved_gib_mean: 6.549
+      source: artifacts/cstnet_d2_a0_b0_m2_drop_ip_id_formal
+  CipherSpectrum_tls_core_v2:
+    root_path: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data
+    view_dir: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data\reports\CipherSpectrum_tls_core_v2_ablation_views
+    ready_cache_fingerprint: e631073fd47c75deb0e66507fe2a1efcdcfab12016d33e1319590becc377aa4b
+    validated_reference:
+      test_macro_f1_seed42: 0.9251883030
+      non_concat_stage_a_steps_per_second: 4.6130505671
+      non_concat_stage_a_peak_reserved_gib: 6.939
+      source: artifacts/cipherspectrum_d2_a0_b0_formal
+
+cli_contract:
+  required_flags:
+    - --views D2
+    - --stage-a-epochs 100
+    - --stage-b-epochs 100
+    - --eval-every-n-epochs 5
+    - --stage-a-selection-policy fixed_last
+    - --layer-consistency-mode flow_presence
+    - --stage-a-layer-pair tcp_core,tls_record,0.2,2,independent_flow,flow_nt_xent,constant,1
+    - --ssl-mask-semantics zero_legacy
+    - --dataset-backend npz
+    - --model-ready-cache-policy require
+    - --packet-selection-policy first_n
+    - --enable-dynamic-flow-working-set
+    - --target-packets-per-device-batch 1024
+    - --target-effective-flows-per-update 32
+    - --min-physical-flows-per-batch 2
+    - --stage-a-training-precision bf16
+    - --stage-a-optimizer-impl adamw
+    - --disable-sparse-runtime-stats
+    - --stage-a-checkpoint-every-n-epochs 1
+    - --stage-a-keep-recent-checkpoints 2
+    - --stage-a-profile-warmup-steps 50
+    - --stage-a-profile-measured-steps 200
+    - --stage-a-telemetry-every-n-epochs 5
+    - --stage-a-telemetry-batches-per-epoch 1
+  forbidden_flags:
+    - --stage-a-concat-ssl-views
+    - --stage-a-concat-compact-dispatch
+    - --enable-compact-grouped-dispatch
+    - --disable-stage-a-memory-guard
+  dataset_flags:
+    cstnet_tls_1.3_tls_core_v2:
+      - --drop-field-name ip.id
+    CipherSpectrum_tls_core_v2: []

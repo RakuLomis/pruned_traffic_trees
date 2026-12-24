@@ -1,0 +1,114 @@
+# Fast extractor config for preprocessing_pipeline_v2
+# Keep high-value fields for PTGA/SSL tasks, skip deep x509 by default.
+
+extractor:
+  engine: tshark_fields  # release-safe default until three-seed model parity passes
+  fallback_engine: tshark_fields
+  field_contract: Data/pcap_field_contract_v1.yaml
+  strict_schema: true
+  write_audit_report: true
+  packet_limit_per_pcap: null
+  value_format: raw_hex  # raw_hex | readable
+  include_tls_x509: false
+  include_payload_stats: true
+  custom_protocols:
+    quic:
+      enabled: true
+      udp_port_hints: [443, 4433, 8443]
+    vmess:
+      enabled: true
+      tcp_port_hints: []
+      udp_port_hints: []
+
+fields:
+  core:
+    - frame.number
+    - frame.time_epoch
+    - frame.len
+    - label
+    - capture.id
+  ethernet:
+    - eth.dst
+    - eth.dst.lg
+    - eth.dst.ig
+    - eth.src
+    - eth.src.lg
+    - eth.src.ig
+    - eth.type
+  ip:
+    - ip.version
+    - ip.hdr_len
+    - ip.dsfield
+    - ip.dsfield.dscp
+    - ip.dsfield.ecn
+    - ip.len
+    - ip.id
+    - ip.flags
+    - ip.flags.rb
+    - ip.flags.df
+    - ip.flags.mf
+    - ip.frag_offset
+    - ip.ttl
+    - ip.proto
+    - ip.checksum
+    - ip.src
+    - ip.dst
+  tcp:
+    - tcp.srcport
+    - tcp.dstport
+    - tcp.stream
+    - tcp.seq
+    - tcp.seq_raw
+    - tcp.ack
+    - tcp.ack_raw
+    - tcp.hdr_len
+    - tcp.len
+    - tcp.pdu.size
+    - tcp.checksum
+    - tcp.urgent_pointer
+    - tcp.window_size
+    - tcp.window_size_value
+    - tcp.window_size_scalefactor
+    - tcp.flags
+    - tcp.flags.res
+    - tcp.flags.ae
+    - tcp.flags.cwr
+    - tcp.flags.ece
+    - tcp.flags.urg
+    - tcp.flags.syn
+    - tcp.flags.ack
+    - tcp.flags.fin
+    - tcp.flags.reset
+    - tcp.flags.push
+    - tcp.option_kind
+    - tcp.option_len
+    - tcp.options.mss
+    - tcp.options.mss_val
+    - tcp.options.wscale
+    - tcp.options.wscale.shift
+    - tcp.options.wscale.multiplier
+    - tcp.options.sack_perm
+    - tcp.options.sack_le
+    - tcp.options.sack_re
+    - tcp.options.timestamp
+    - tcp.options.timestamp.tsval
+    - tcp.options.timestamp.tsecr
+    - tcp.reassembled_segments
+  udp:
+    - udp.srcport
+    - udp.dstport
+    - udp.length
+  tls_basic:
+    - tls.record.content_type
+    - tls.record.version
+    - tls.record.length
+    - tls.handshake.type
+    - tls.handshake.length
+  flow_stats:
+    - flow.bytes_l3
+    - flow.l4_payload_len
+  custom:
+    - quic.is_long_header
+    - quic.version
+    - quic.packet_type
+    - vmess.marker

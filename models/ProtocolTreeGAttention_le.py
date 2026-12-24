@@ -125,7 +125,8 @@ class PTGAMiniExpert(nn.Module):
                  edge_index: torch.Tensor,
                  hidden_dim: int = 128, 
                  num_heads: int = 4, 
-                 dropout_rate: float = 0.3):
+                 dropout_rate: float = 0.3,
+                 ssl_mask_semantics: str = "zero_legacy"):
         
         super().__init__()
         
@@ -134,6 +135,15 @@ class PTGAMiniExpert(nn.Module):
         self.dropout_rate = dropout_rate
         self.node_fields = node_fields_list
         self.num_nodes = len(self.node_fields)
+        self.ssl_mask_semantics = str(ssl_mask_semantics).strip().lower()
+        if self.ssl_mask_semantics not in {"zero_legacy", "explicit_token"}:
+            raise ValueError(
+                f"unsupported SSL mask semantics: {self.ssl_mask_semantics!r}"
+            )
+        if self.ssl_mask_semantics == "explicit_token":
+            self.ssl_mask_token = nn.Parameter(torch.randn(1, hidden_dim) * 0.01)
+        else:
+            self.register_parameter("ssl_mask_token", None)
 
         self.register_buffer('edge_index', edge_index)
 
@@ -210,7 +220,17 @@ class PTGAMiniExpert(nn.Module):
         batch_dict = {
             key: val
             for key, val in data
-            if key not in ['edge_index', 'y', 'num_nodes', 'batch', 'ptr']
+            if key not in [
+                'edge_index',
+                'y',
+                'num_nodes',
+                'batch',
+                'ptr',
+                'ssl_field_mask',
+                'ssl_field_mask_names',
+                'original_graph_indices',
+                'original_graph_count',
+            ]
         }
 
         embedded_vectors = self.field_embedder(batch_dict)
@@ -227,6 +247,21 @@ class PTGAMiniExpert(nn.Module):
             raise ValueError("Cannot infer batch size from input data.")
         device = next(self.parameters()).device
 
+        ssl_mask_by_field: Dict[str, torch.Tensor] = {}
+        if self.ssl_mask_semantics == "explicit_token":
+            mask_matrix = getattr(data, "ssl_field_mask", None)
+            mask_names = getattr(data, "ssl_field_mask_names", None)
+            if mask_matrix is not None or mask_names is not None:
+                if not torch.is_tensor(mask_matrix) or mask_matrix.dim() != 2:
+                    raise ValueError("ssl_field_mask must be a rank-2 tensor")
+                names = [str(name) for name in (mask_names or [])]
+                if int(mask_matrix.size(0)) != B or int(mask_matrix.size(1)) != len(names):
+                    raise ValueError("ssl_field_mask shape does not match batch/name metadata")
+                ssl_mask_by_field = {
+                    name: mask_matrix[:, index].to(device=device, dtype=torch.bool)
+                    for index, name in enumerate(names)
+                }
+
         node_feature_list = []
 
         # ============================================================
@@ -237,6 +272,10 @@ class PTGAMiniExpert(nn.Module):
             vec = aligned_vectors.get(field_name)
 
             if vec is not None:
+                field_mask = ssl_mask_by_field.get(field_name)
+                if field_mask is not None:
+                    token = self.ssl_mask_token.expand(B, -1)
+                    vec = torch.where(field_mask.unsqueeze(-1), token, vec)
                 node_feature_list.append(vec)
             else:
                 # 使用该节点专属 token
@@ -266,7 +305,7 @@ class PTGAMiniExpert(nn.Module):
         x = F.elu(x)
         x = self.conv2(x, edge_index)
 
-        graph_embedding = global_mean_pool(x, batch_idx)
+        graph_embedding = global_mean_pool(x, batch_idx, size=B)
 
         return graph_embedding, feature_gate
 
@@ -287,13 +326,15 @@ class HierarchicalMoE(nn.Module):
                  hidden_dim: int = 128,
                  num_heads: int = 4,
                  dropout_rate: float = 0.3,
-                 expert_gate_noise_std: float = 0.0):
+                 expert_gate_noise_std: float = 0.0,
+                 ssl_mask_semantics: str = "zero_legacy"):
 
         super().__init__()
 
         self.use_flow_features = use_flow_features
         self.hidden_dim = hidden_dim
         self.expert_gate_noise_std = float(expert_gate_noise_std)
+        self.ssl_mask_semantics = str(ssl_mask_semantics).strip().lower()
 
         self.shared_field_embedder = FieldEmbedding(config_path, vocab_path)
 
@@ -308,7 +349,8 @@ class HierarchicalMoE(nn.Module):
                 edge_index=graph_info['edge_index'],
                 hidden_dim=hidden_dim,
                 num_heads=num_heads,
-                dropout_rate=dropout_rate
+                dropout_rate=dropout_rate,
+                ssl_mask_semantics=self.ssl_mask_semantics,
             )
 
         self.gnn_expert_names = sorted(list(self.experts.keys()))
@@ -363,6 +405,7 @@ class HierarchicalMoE(nn.Module):
         batch_dict: Dict[str, Any],
         return_packet_repr: bool = False,
         return_expert_embeddings: bool = False,
+        return_moe_details: bool = False,
     ):
 
         expert_embeddings = []
@@ -406,17 +449,36 @@ class HierarchicalMoE(nn.Module):
 
         # 4️⃣ 加权融合
         stacked = torch.stack(expert_embeddings, dim=1)
-        expert_weights = expert_weights.unsqueeze(-1)
-        weighted_sum = torch.sum(stacked * expert_weights, dim=1)
+        weighted_sum = torch.sum(stacked * expert_weights.unsqueeze(-1), dim=1)
 
         logits = self.aggregator(weighted_sum)
 
+        moe_details = None
+        if return_moe_details:
+            expert_names = list(expert_embedding_dict)
+            total_mask = torch.ones_like(expert_weights)
+            moe_details = {
+                "expert_names": expert_names,
+                "expert_embeddings": expert_embedding_dict,
+                "expert_weights": expert_weights,
+                "total_sparse_mask": total_mask,
+                "weighted_contributions": stacked * expert_weights.unsqueeze(-1),
+            }
+
+        if return_packet_repr and return_expert_embeddings and return_moe_details:
+            return logits, all_gates, weighted_sum, expert_embedding_dict, moe_details
         if return_packet_repr and return_expert_embeddings:
             return logits, all_gates, weighted_sum, expert_embedding_dict
+        if return_packet_repr and return_moe_details:
+            return logits, all_gates, weighted_sum, moe_details
         if return_packet_repr:
             return logits, all_gates, weighted_sum
+        if return_expert_embeddings and return_moe_details:
+            return logits, all_gates, expert_embedding_dict, moe_details
         if return_expert_embeddings:
             return logits, all_gates, expert_embedding_dict
+        if return_moe_details:
+            return logits, all_gates, moe_details
         return logits, all_gates
 
     # =========================================================

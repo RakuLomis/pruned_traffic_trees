@@ -8,12 +8,16 @@ import numpy as np
 from torch_geometric.data import Data 
 from models.FieldEmbedding import FieldEmbedding
 from utils.dataframe_tools import protocol_tree, add_root_layer
-from utils.data_loader import _preprocess_address
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import torch.nn as nn
 from typing import Dict, List, Any
 from typing import Optional
 import gc
+
+from utils.field_matrix_encoder import (
+    canonicalize_categorical_series,
+    encode_field_series,
+)
 
 
 class GNNTrafficDataset(Dataset):
@@ -28,10 +32,11 @@ class GNNTrafficDataset(Dataset):
                 use_flow_features: bool = False, use_ip_address: bool = True, use_mac_address: bool = True, 
                 use_port: bool = True, 
                 backbone_mode: str = 'expert_local',
-                enable_virtual_sink: bool = False,
-                virtual_sink_name: str = "__VIRTUAL_SINK__",
-                obfuscation_config: Optional[Dict[str, Any]] = None,
-                distilled_graph_spec_path: Optional[str] = None):
+                 enable_virtual_sink: bool = False,
+                 virtual_sink_name: str = "__VIRTUAL_SINK__",
+                 obfuscation_config: Optional[Dict[str, Any]] = None,
+                 distilled_graph_spec_path: Optional[str] = None,
+                 static_batch_cache_size: int = 0):
         super().__init__()
         print(f"\nInitializing Hierarchical GNNTrafficDataset (Flow Features: {use_flow_features})...")
         self.use_flow_features = use_flow_features
@@ -43,6 +48,8 @@ class GNNTrafficDataset(Dataset):
         self.virtual_sink_name = str(virtual_sink_name)
         self.obfuscation_config = obfuscation_config
         self.distilled_graph_spec_path = distilled_graph_spec_path
+        self.static_batch_cache_size = max(0, int(static_batch_cache_size))
+        self._batch_structure_cache: OrderedDict = OrderedDict()
 
 
         with open(config_path, 'r') as f:
@@ -81,13 +88,21 @@ class GNNTrafficDataset(Dataset):
         self.labels = torch.tensor(dataframe['label_id'].values, dtype=torch.long)
         # Keep per-packet flow id for flow-level loss/evaluation aggregation.
         if 'stream_id' in dataframe.columns:
+            normalized_stream_ids = dataframe['stream_id'].fillna('__MISSING_STREAM__').astype(str)
             flow_codes, _ = pd.factorize(
-                dataframe['stream_id'].fillna('__MISSING_STREAM__').astype(str),
+                normalized_stream_ids,
                 sort=False
             )
             self.flow_ids = torch.tensor(flow_codes, dtype=torch.long)
+            self.packet_positions = torch.tensor(
+                normalized_stream_ids.groupby(normalized_stream_ids, sort=False)
+                .cumcount()
+                .to_numpy(),
+                dtype=torch.long,
+            )
         else:
             self.flow_ids = torch.arange(len(dataframe), dtype=torch.long)
+            self.packet_positions = torch.zeros(len(dataframe), dtype=torch.long)
         self.TORCH_LONG_MAX = torch.iinfo(torch.long).max
         # self.decimal_fields = {'tcp.stream'}
 
@@ -394,31 +409,6 @@ class GNNTrafficDataset(Dataset):
         return torch.stack(masks, dim=1).contiguous()
     
     def _preprocess_all(self, df: pd.DataFrame) -> pd.DataFrame:
-        # Vectorized column preprocessing.
-        def bin_port_from_hex(x): # ?!?
-            if not pd.notna(x): return 0 # Bin 0
-            try:
-                port_int = int(str(x).split('.')[0], 16) 
-                if 1 <= port_int <= 1023: return 1 # Bin 1
-                elif 1024 <= port_int <= 49151: return 2 # Bin 2
-                elif port_int >= 49152: return 3 # Bin 3
-                else: return 0 # Bin 0
-            except ValueError: return 0
-
-        def robust_hex_to_int(x):
-            if not pd.notna(x): return 0
-            try: return min(int(str(x).split('.')[0], 16), self.TORCH_LONG_MAX)
-            except ValueError: return 0
-
-        def robust_timestamp_to_tsval(x):
-            if not pd.notna(x): return 0
-            try:
-                s = str(x).lower().replace('0x', '')
-                if len(s) != 20 or not s.startswith('080a'): return 0
-                tsval_hex = s[4:12]
-                return int(tsval_hex, 16)
-            except (ValueError, TypeError): return 0
-
         processed_data_dict = {}
         
         # ?
@@ -434,88 +424,21 @@ class GNNTrafficDataset(Dataset):
             if field_name not in self.config:
                 continue # ?
 
-            config = self.config[field_name]
-            col_data = df[field_name]
-            field_type = config['type']
-
-            if field_type in ['address_ipv4', 'address_mac']:
-                processed_data_dict[field_name] = col_data.apply(lambda x: _preprocess_address(x, field_type))
-            
-            elif field_type == 'categorical':
-                # ?! ?!!?
-                if field_name in self.port_fields and self.use_port:
-                    # a. Hex Port -> Bin ID (0, 1, 2, 3)
-                    binned_data = col_data.apply(bin_port_from_hex)
-                    # b. Map Bin ID -> Embedding Index (?{0:0, 1:1, ...})
-                    vocab_map = self.vocab_maps[field_name]
-                    oov_index = 0 # (0 ?0)
-                    processed_data_dict[field_name] = binned_data.map(vocab_map).fillna(oov_index).astype(np.int32)
-                
-                # ?!?? ?
-                elif field_name in self.vocab_maps:
-                    vocab_map = self.vocab_maps[field_name]
-                    oov_index = vocab_map.get('__OOV__', 0)
-                    processed_data_dict[field_name] = col_data.fillna('__OOV__').astype(str).str.lower().str.replace('0x','').map(vocab_map).fillna(oov_index).astype(np.int32)
-                else:
-                    pass # (D?serialNumber)
-
-            elif field_type == 'numerical':
-                if field_name in self.decimal_fields: # (?tcp.stream)
-                    processed_data_dict[field_name] = pd.to_numeric(col_data, errors='coerce').fillna(0).astype(np.int32)
-                elif field_name == 'tcp.options.timestamp': # (?080a...)
-                    # processed_data_dict[field_name] = col_data.apply(robust_timestamp_to_tsval).astype(np.int64)
-                    # ?!  !!?
-                    # 1. ?
-                    # 2. ?np.log1p (log(x+1)) ?
-                    # 3. ?float32
-                    # processed_data_dict[field_name] = col_data.apply(robust_timestamp_to_tsval).apply(np.log1p).astype(np.float32)
-                    values = col_data.apply(robust_timestamp_to_tsval).astype(np.float32)
-
-                    # =============================
-                    # IAT / Timestamp Noise
-                    # =============================
-                    if (
-                        self.obfuscation_config
-                        and self.obfuscation_config.get("iat_noise") is not None
-                    ):
-                        sigma = self.obfuscation_config["iat_noise"]
-                        values = values + np.random.normal(
-                            0,
-                            sigma,
-                            size=len(values)
-                        )
-                
-                    values = np.log1p(values)
-                    processed_data_dict[field_name] = values.astype(np.float32)
-
-                else: # (? ip.len, tcp.len, tsval, tsecr ...)
-                    # processed_data_dict[field_name] = col_data.apply(robust_hex_to_int).astype(np.int32)
-                    values = col_data.apply(robust_hex_to_int).astype(np.float32)
-
-                    # =============================
-                    # Packet Length Obfuscation
-                    # =============================
-                    if (
-                        self.obfuscation_config
-                        and field_name == "ip.len"
-                        and self.obfuscation_config.get("len_noise") is not None
-                    ):
-                        noise_level = self.obfuscation_config["len_noise"]
-                        noise = np.random.uniform(
-                            -noise_level,
-                            noise_level,
-                            size=len(values)
-                        )
-                        values = values * (1 + noise)
-
-                    # Stabilize numerical scale for length-like hex fields.
-                    values = np.clip(values, a_min=0.0, a_max=None)
-                    values = np.log1p(values)
-
-                    processed_data_dict[field_name] = values.astype(np.float32)
-
+            encoded = encode_field_series(
+                field_name=field_name,
+                values=df[field_name],
+                field_config=self.config[field_name],
+                vocab_maps=self.vocab_maps,
+                port_fields=self.port_fields,
+                decimal_fields=self.decimal_fields,
+                use_port=self.use_port,
+                torch_long_max=self.TORCH_LONG_MAX,
+                obfuscation_config=self.obfuscation_config,
+            )
+            if encoded is not None:
+                processed_data_dict[field_name] = encoded
             else:
-                 print(f"{field_name}: {field_type}")
+                print(f"{field_name}: {self.config[field_name]['type']}")
             
             
         return pd.DataFrame(processed_data_dict)
@@ -593,6 +516,33 @@ class GNNTrafficDataset(Dataset):
         repeated = base_edge_index.unsqueeze(0) + offsets
         return repeated.permute(1, 0, 2).reshape(2, -1).contiguous()
 
+    def _get_batch_structure(
+        self,
+        expert_name: str,
+        graph_info: Dict[str, Any],
+        batch_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (str(expert_name), int(batch_size))
+        if self.static_batch_cache_size > 0 and key in self._batch_structure_cache:
+            edge_index, batch_vec = self._batch_structure_cache.pop(key)
+            self._batch_structure_cache[key] = (edge_index, batch_vec)
+            return edge_index, batch_vec
+
+        num_nodes_per_graph = len(graph_info['all_nodes'])
+        edge_index = self._get_batched_edge_index(
+            graph_info['edge_index'],
+            num_nodes_per_graph=num_nodes_per_graph,
+            batch_size=batch_size,
+        )
+        batch_vec = torch.arange(batch_size, dtype=torch.long).repeat_interleave(
+            num_nodes_per_graph
+        )
+        if self.static_batch_cache_size > 0:
+            self._batch_structure_cache[key] = (edge_index, batch_vec)
+            while len(self._batch_structure_cache) > self.static_batch_cache_size:
+                self._batch_structure_cache.popitem(last=False)
+        return edge_index, batch_vec
+
     def collate_from_index(self, batch_indices: List[int]) -> Dict[str, Any]:
         """
         Build one batched `dict[str, Data]` from index list.
@@ -604,6 +554,7 @@ class GNNTrafficDataset(Dataset):
         batch_size = idx.numel()
         labels = self.labels.index_select(0, idx)
         flow_ids = self.flow_ids.index_select(0, idx)
+        packet_positions = self.packet_positions.index_select(0, idx)
         batched: Dict[str, Any] = {}
 
         for expert_name, graph_info in self.expert_graphs.items():
@@ -614,17 +565,10 @@ class GNNTrafficDataset(Dataset):
                 feature_dict[field_name] = expert_tensors[field_name].index_select(0, idx)
 
             num_nodes_per_graph = len(graph_info['all_nodes'])
-            # Build batched edge_index on the fly.
-            # In flow-centric variable-size batching, caching by batch size can
-            # continuously grow and trigger host-memory pressure.
-            batched_edge_index = self._get_batched_edge_index(
-                graph_info['edge_index'],
-                num_nodes_per_graph=num_nodes_per_graph,
-                batch_size=batch_size,
-            )
-
-            batch_vec = torch.arange(batch_size, dtype=torch.long).repeat_interleave(
-                num_nodes_per_graph
+            batched_edge_index, batch_vec = self._get_batch_structure(
+                expert_name,
+                graph_info,
+                batch_size,
             )
 
             batched[expert_name] = Data(
@@ -642,6 +586,7 @@ class GNNTrafficDataset(Dataset):
             ]
             batched['flow_stats'] = torch.stack(flow_cols, dim=1).contiguous()
         batched['flow_ids'] = flow_ids
+        batched['packet_positions'] = packet_positions
         batched['expert_presence_mask'] = self.expert_presence_cache.index_select(0, idx)
         batched['expert_presence_names'] = list(self.expert_names)
 

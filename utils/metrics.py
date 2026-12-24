@@ -50,3 +50,26 @@ def calculate_metrics(confusion_matrix: torch.Tensor):
     # metrics['loss'] = ...
     
     return metrics
+
+
+def calculate_per_class_metrics(confusion_matrix: torch.Tensor):
+    """Return precision, recall, F1 and support vectors for each class."""
+
+    matrix = confusion_matrix.to(dtype=torch.float64)
+    tp = matrix.diag()
+    fp = matrix.sum(dim=0) - tp
+    fn = matrix.sum(dim=1) - tp
+    support = matrix.sum(dim=1)
+    precision = torch.where(tp + fp > 0, tp / (tp + fp), torch.zeros_like(tp))
+    recall = torch.where(tp + fn > 0, tp / (tp + fn), torch.zeros_like(tp))
+    f1 = torch.where(
+        precision + recall > 0,
+        2 * precision * recall / (precision + recall),
+        torch.zeros_like(precision),
+    )
+    return {
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "support": support.to(dtype=torch.int64),
+    }

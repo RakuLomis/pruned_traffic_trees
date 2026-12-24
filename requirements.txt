@@ -1,5 +1,6 @@
 numpy>=1.24
 pandas>=2.0
+psutil>=5.9
 pytest>=7.4
 PyYAML>=6.0
 scapy>=2.5

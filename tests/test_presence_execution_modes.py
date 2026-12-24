@@ -9,6 +9,7 @@ from torch_geometric.data import Data
 
 from models.ProtocolTreeGAttention_le import HierarchicalMoE
 from models.SparseProtocolTreeGAttention import SparseHierarchicalMoE
+from utils.pyg_batch_utils import concat_ssl_views
 
 
 class _FakeExpert(nn.Module):
@@ -137,6 +138,88 @@ def test_dense_mask_and_grouped_skip_are_semantically_equivalent(toy_model):
     assert torch.allclose(dense(batch)[0], sparse(batch)[0], atol=1e-6, rtol=0)
 
 
+def test_precompacted_grouped_expert_matches_runtime_compaction(toy_model):
+    reference, _ = toy_model(mask=True, skip=True)
+    compact, _ = toy_model(mask=True, skip=True)
+    compact.load_state_dict(reference.state_dict())
+    mask = [[1, 0], [1, 1], [0, 1]]
+    reference_batch = make_batch(mask=mask)
+    compact_batch = make_batch(mask=mask)
+    compact_tls = _expert_data([[30.0, 40.0], [50.0, 60.0]])
+    compact_tls.original_graph_indices = torch.tensor([1, 2], dtype=torch.long)
+    compact_tls.original_graph_count = 3
+    compact_batch["tls"] = compact_tls
+
+    reference_logits, _, reference_experts = reference(
+        reference_batch,
+        return_expert_embeddings=True,
+    )
+    compact_logits, _, compact_experts = compact(
+        compact_batch,
+        return_expert_embeddings=True,
+    )
+    assert torch.equal(compact_logits, reference_logits)
+    assert torch.equal(compact_experts["tls"], reference_experts["tls"])
+
+
+def test_compact_concat_single_forward_matches_two_serial_eval_forwards(toy_model):
+    serial, _ = toy_model(mask=True, skip=True)
+    packed_model, _ = toy_model(mask=True, skip=True)
+    packed_model.load_state_dict(serial.state_dict())
+    presence = [[1, 0], [1, 1], [0, 1]]
+
+    def make_view(ip_values, tls_values):
+        batch = {
+            "ip": _expert_data(ip_values),
+            "tls": _expert_data(tls_values),
+            "flow_ids": torch.tensor([10, 10, 20]),
+            "packet_positions": torch.tensor([0, 1, 0]),
+            "expert_presence_mask": torch.tensor(presence, dtype=torch.float32),
+            "expert_presence_names": ["ip", "tls"],
+        }
+        compact_tls = _expert_data([tls_values[1], tls_values[2]])
+        compact_tls.original_graph_indices = torch.tensor([1, 2], dtype=torch.long)
+        compact_tls.original_graph_count = 3
+        batch["tls"] = compact_tls
+        return batch
+
+    left = make_view(
+        [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+        [[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]],
+    )
+    right = make_view(
+        [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]],
+        [[70.0, 80.0], [90.0, 100.0], [110.0, 120.0]],
+    )
+    left_logits, _, left_packet, left_experts = serial(
+        left, return_packet_repr=True, return_expert_embeddings=True
+    )
+    right_logits, _, right_packet, right_experts = serial(
+        right, return_packet_repr=True, return_expert_embeddings=True
+    )
+
+    packed, split_at = concat_ssl_views(
+        left,
+        right,
+        {
+            "ip": {"num_nodes_per_graph": 1, "sink_idx": 0},
+            "tls": {"num_nodes_per_graph": 1, "sink_idx": 0},
+        },
+    )
+    packed_logits, _, packed_packet, packed_experts = packed_model(
+        packed, return_packet_repr=True, return_expert_embeddings=True
+    )
+
+    assert split_at == 3
+    assert torch.equal(packed_logits[:split_at], left_logits)
+    assert torch.equal(packed_logits[split_at:], right_logits)
+    assert torch.equal(packed_packet[:split_at], left_packet)
+    assert torch.equal(packed_packet[split_at:], right_packet)
+    for name in ("ip", "tls"):
+        assert torch.equal(packed_experts[name][:split_at], left_experts[name])
+        assert torch.equal(packed_experts[name][split_at:], right_experts[name])
+
+
 def test_actual_skip_reduces_executed_samples(toy_model):
     model, calls = toy_model(mask=True, skip=True)
     model(make_batch(mask=[[1, 0], [1, 1], [0, 1]]))
@@ -189,3 +272,21 @@ def test_legacy_grouped_batch_skip_only_masks_weights_at_expert_level(toy_model)
         "tls": 2,
     }
     assert torch.equal(model._latest_expert_weights, torch.full((3, 2), 0.5))
+
+
+def test_optional_moe_details_preserve_default_output_and_expose_live_weights(toy_model):
+    model, _ = toy_model(mask=True, skip=False)
+    batch = make_batch(mask=[[1, 0], [1, 1], [0, 1]])
+
+    default_output = model(batch)
+    logits, _, details = model(batch, return_moe_details=True)
+
+    assert len(default_output) == 2
+    assert torch.equal(logits, default_output[0])
+    assert details["expert_names"] == ["ip", "tls"]
+    assert details["expert_weights"].requires_grad
+    assert details["weighted_contributions"].shape == (3, 2, 2)
+    assert torch.equal(
+        details["total_sparse_mask"],
+        torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+    )

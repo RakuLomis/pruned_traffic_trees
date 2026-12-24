@@ -11,6 +11,19 @@ from sklearn.model_selection import train_test_split
 from collections import Counter
 import hashlib
 import json
+import math
+
+from utils.field_value_codec import canonicalize_csv_token
+
+
+def _progress_types(values, limit: int = 3) -> str:
+    """Return a compact, stable label summary for progress-bar postfixes."""
+    # pandas performs the uniqueness scan in vectorized code; only the small
+    # set of distinct labels crosses back into Python for formatting.
+    labels = sorted(str(value) for value in pd.unique(values.dropna()))
+    if len(labels) <= limit:
+        return ",".join(labels) if labels else "-"
+    return f"{','.join(labels[:limit])},+{len(labels) - limit}"
 
 def get_file_path(dir_path: str, prefix: Optional[str] = None, postfix: Optional[str] = None): 
     """
@@ -690,10 +703,12 @@ def generate_vocabulary_memory_optimized(
         unique_values_set = master_unique_values[field]
         
         # 我们使用一个更健壮的方式来处理str/int混合
-        unique_str_values = sorted([
-            f'{int(float(v)):x}' if v.replace('.','',1).isdigit() else str(v).lower().replace('0x','')
-            for v in unique_values_set
-        ])
+        canonical_values = {
+            token
+            for value in unique_values_set
+            if (token := canonicalize_csv_token(field, value)) is not None
+        }
+        unique_str_values = sorted(canonical_values)
         
         vocab_map = {val: i for i, val in enumerate(unique_str_values)}
         vocab_map['__OOV__'] = len(vocab_map) # OOV索引为0
@@ -1190,6 +1205,124 @@ def global_stratified_split(
     print(f" - 测试集已保存到: {test_path}")
     print("\n全局数据集分割步骤已成功完成！")
 
+def _balanced_flow_partition(
+    flow_packet_counts: Dict[str, int],
+    *,
+    validation_size: float,
+    test_size: float,
+) -> Tuple[List[str], List[str], List[str]]:
+    """Deterministically balance indivisible flows by packet load."""
+    train_size = 1.0 - validation_size - test_size
+    if train_size <= 0 or validation_size < 0 or test_size < 0:
+        raise ValueError("split ratios must be non-negative and sum to less than one")
+    names = ("train", "validation", "test")
+    ratios = {"train": train_size, "validation": validation_size, "test": test_size}
+    total = sum(int(count) for count in flow_packet_counts.values())
+    targets = {name: ratios[name] * total for name in names}
+    assigned = {name: 0 for name in names}
+    partitions: Dict[str, List[str]] = {name: [] for name in names}
+    ordered = sorted(flow_packet_counts, key=lambda fid: (-int(flow_packet_counts[fid]), str(fid)))
+
+    for position, flow_id in enumerate(ordered):
+        remaining_items = len(ordered) - position
+        required_empty = [name for name in names if ratios[name] > 0 and not partitions[name]]
+        candidates = required_empty if remaining_items == len(required_empty) else list(names)
+        # The split with the largest remaining packet budget receives the next
+        # largest flow. Stable name order resolves exact ties.
+        selected = max(candidates, key=lambda name: (targets[name] - assigned[name], -names.index(name)))
+        partitions[selected].append(flow_id)
+        assigned[selected] += int(flow_packet_counts[flow_id])
+
+    return partitions["train"], partitions["validation"], partitions["test"]
+
+
+def _flow_count_stratified_partition(
+    flow_packet_counts: Dict[str, int],
+    *,
+    validation_size: float,
+    test_size: float,
+    flow_length_bins: int = 4,
+    random_state: int = 42,
+) -> Tuple[List[str], List[str], List[str]]:
+    """Split indivisible flows by flow count, using length only as a stratum.
+
+    Unlike :func:`_balanced_flow_partition`, packet counts do not determine the
+    target size of a split.  They are used only to place similarly sized flows
+    into deterministic quantile-like bins before each bin is apportioned by
+    the remaining flow-count quotas.
+    """
+    train_size = 1.0 - validation_size - test_size
+    if train_size <= 0 or validation_size < 0 or test_size < 0:
+        raise ValueError("split ratios must be non-negative and sum to less than one")
+
+    flow_ids = sorted(flow_packet_counts, key=lambda fid: (int(flow_packet_counts[fid]), str(fid)))
+    flow_count = len(flow_ids)
+    if flow_count < 3:
+        return flow_ids, [], []
+
+    holdout_target = max(
+        2,
+        int(math.floor(flow_count * (validation_size + test_size) + 0.5)),
+    )
+    test_target = max(1, int(math.floor(flow_count * test_size + 0.5)))
+    validation_target = max(1, holdout_target - test_target)
+    while validation_target + test_target >= flow_count:
+        if validation_target >= test_target and validation_target > 1:
+            validation_target -= 1
+        elif test_target > 1:
+            test_target -= 1
+        else:
+            break
+    targets = {
+        "train": flow_count - validation_target - test_target,
+        "validation": validation_target,
+        "test": test_target,
+    }
+
+    bin_count = max(1, min(int(flow_length_bins), flow_count))
+    bins: List[List[str]] = [[] for _ in range(bin_count)]
+    for rank, flow_id in enumerate(flow_ids):
+        bin_index = min((rank * bin_count) // flow_count, bin_count - 1)
+        bins[bin_index].append(flow_id)
+
+    rng = np.random.default_rng(int(random_state))
+    partitions: Dict[str, List[str]] = {name: [] for name in ("train", "validation", "test")}
+    remaining = dict(targets)
+    remaining_total = flow_count
+    names = ("train", "validation", "test")
+
+    for bin_flows in bins:
+        shuffled = list(bin_flows)
+        rng.shuffle(shuffled)
+        bin_size = len(shuffled)
+        exact = {
+            name: (bin_size * remaining[name] / remaining_total if remaining_total else 0.0)
+            for name in names
+        }
+        allocation = {name: min(remaining[name], int(math.floor(exact[name]))) for name in names}
+        unassigned = bin_size - sum(allocation.values())
+        while unassigned > 0:
+            candidates = [name for name in names if allocation[name] < remaining[name]]
+            selected = max(
+                candidates,
+                key=lambda name: (exact[name] - allocation[name], remaining[name] - allocation[name], -names.index(name)),
+            )
+            allocation[selected] += 1
+            unassigned -= 1
+
+        start = 0
+        for name in names:
+            end = start + allocation[name]
+            partitions[name].extend(shuffled[start:end])
+            remaining[name] -= allocation[name]
+            start = end
+        remaining_total -= bin_size
+
+    if any(remaining.values()):
+        raise RuntimeError(f"flow-count allocation did not meet targets: {remaining}")
+    return partitions["train"], partitions["validation"], partitions["test"]
+
+
 def global_stratified_split_memory_optimized(
     source_csv_path: str,
     output_dir: str,
@@ -1200,6 +1333,10 @@ def global_stratified_split_memory_optimized(
     flow_id_col: str = 'stream_id',
     stratify_by_flow_length: bool = False,
     flow_length_bins: int = 4,
+    flow_balance_mode: Literal['packet', 'count'] = 'packet',
+    random_state: int = 42,
+    expected_total_rows: Optional[int] = None,
+    show_progress: bool = True,
 ):
     """
     Memory-optimized global split.
@@ -1210,6 +1347,9 @@ def global_stratified_split_memory_optimized(
     - stratify_by_flow_length=True (only valid when split_by_flow=True):
       use (label, flow_length_bin) style stratification inside each label to
       better match flow-length distributions across train/val/test.
+    - flow_balance_mode='packet': target packet-load ratios (legacy behavior).
+    - flow_balance_mode='count': target flow-count ratios and use flow length
+      only as an auxiliary stratum.
     """
     print('=' * 60)
     print('### Start global split (memory optimized) ###')
@@ -1226,8 +1366,22 @@ def global_stratified_split_memory_optimized(
     valid_rows_processed = 0
 
     use_cols = ['label', flow_id_col] if split_by_flow else ['label']
+    total_chunks = (
+        math.ceil(expected_total_rows / chunk_size)
+        if expected_total_rows is not None and expected_total_rows > 0
+        else None
+    )
     with pd.read_csv(source_csv_path, dtype=str, usecols=use_cols, chunksize=chunk_size) as reader:
-        for chunk in tqdm(reader, desc='Scanning labels'):
+        scan_progress = tqdm(
+            reader,
+            total=total_chunks,
+            desc='[3/3] Scan types',
+            unit='chunk',
+            dynamic_ncols=True,
+            disable=not show_progress,
+        )
+        for chunk in scan_progress:
+            scan_progress.set_postfix_str(f"type={_progress_types(chunk['label'])}")
             if header is None:
                 full_header_df = pd.read_csv(source_csv_path, dtype=str, nrows=0)
                 header = full_header_df.columns.tolist()
@@ -1253,6 +1407,8 @@ def global_stratified_split_memory_optimized(
 
     print(f" -> Scan complete. rows_read={total_rows}, valid_rows={valid_rows_processed}")
     if split_by_flow:
+        if flow_balance_mode not in {'packet', 'count'}:
+            raise ValueError("flow_balance_mode must be either 'packet' or 'count'")
         total_flows = sum(len(v) for v in label_to_flow_indices.values())
         print(f" -> Labels={len(label_to_flow_indices)}, flows={total_flows}")
     else:
@@ -1262,7 +1418,18 @@ def global_stratified_split_memory_optimized(
     train_indices, val_indices, test_indices = [], [], []
 
     if split_by_flow:
-        for label, flow_map in tqdm(label_to_flow_indices.items(), desc='Splitting flow ids'):
+        validation_packets_assigned = 0
+        test_packets_assigned = 0
+        split_progress = tqdm(
+            label_to_flow_indices.items(),
+            total=len(label_to_flow_indices),
+            desc='[3/3] Split types',
+            unit='type',
+            dynamic_ncols=True,
+            disable=not show_progress,
+        )
+        for label, flow_map in split_progress:
+            split_progress.set_postfix_str(f"type={label}, flows={len(flow_map)}")
             flow_ids = list(flow_map.keys())
             if len(flow_ids) < 3:
                 for fid in flow_ids:
@@ -1272,52 +1439,50 @@ def global_stratified_split_memory_optimized(
             train_flow_ids, val_flow_ids, test_flow_ids = None, None, None
 
             if stratify_by_flow_length:
-                # Build packet-count array for each flow.
-                pkt_counts = np.array(
-                    [label_to_flow_pkt_counts[label].get(fid, len(flow_map[fid])) for fid in flow_ids],
-                    dtype=np.int64
-                )
-
-                # Try progressively fewer bins if stratified split is infeasible.
-                max_bins = max(1, min(int(flow_length_bins), len(flow_ids)))
-                for n_bins in range(max_bins, 0, -1):
-                    try:
-                        # qcut with duplicates='drop' can reduce bin count automatically.
-                        flow_bins = pd.qcut(
-                            pkt_counts,
-                            q=n_bins,
-                            labels=False,
-                            duplicates='drop',
-                        )
-                    except ValueError:
-                        continue
-
-                    # If all flows collapse into one bin, stratification is not useful.
-                    if flow_bins is None or len(set(flow_bins.tolist())) < 2:
-                        continue
-
-                    try:
-                        rem_ids, test_flow_ids, rem_bins, _ = train_test_split(
-                            flow_ids, flow_bins, test_size=test_size, random_state=42, stratify=flow_bins
-                        )
-                    except ValueError:
-                        continue
-
-                    val_split_ratio = validation_size / (1.0 - test_size)
-                    try:
-                        train_flow_ids, val_flow_ids = train_test_split(
-                            rem_ids, test_size=val_split_ratio, random_state=42, stratify=rem_bins
-                        )
-                        break
-                    except ValueError:
-                        train_flow_ids, val_flow_ids = rem_ids, []
-                        break
+                flow_counts = {
+                    fid: label_to_flow_pkt_counts[label].get(fid, len(flow_map[fid]))
+                    for fid in flow_ids
+                }
+                if flow_balance_mode == 'count':
+                    label_seed = int(
+                        hashlib.sha256(f"{random_state}:{label}".encode("utf-8")).hexdigest()[:8],
+                        16,
+                    )
+                    train_flow_ids, val_flow_ids, test_flow_ids = _flow_count_stratified_partition(
+                        flow_counts,
+                        validation_size=validation_size,
+                        test_size=test_size,
+                        flow_length_bins=flow_length_bins,
+                        random_state=label_seed,
+                    )
+                else:
+                    train_flow_ids, val_flow_ids, test_flow_ids = _balanced_flow_partition(
+                        flow_counts,
+                        validation_size=validation_size,
+                        test_size=test_size,
+                    )
+                val_packets = sum(label_to_flow_pkt_counts[label][fid] for fid in val_flow_ids)
+                test_packets = sum(label_to_flow_pkt_counts[label][fid] for fid in test_flow_ids)
+                if flow_balance_mode == 'packet':
+                    direct_gap = abs(
+                        (validation_packets_assigned + val_packets)
+                        - (test_packets_assigned + test_packets)
+                    )
+                    swapped_gap = abs(
+                        (validation_packets_assigned + test_packets)
+                        - (test_packets_assigned + val_packets)
+                    )
+                    if swapped_gap < direct_gap:
+                        val_flow_ids, test_flow_ids = test_flow_ids, val_flow_ids
+                        val_packets, test_packets = test_packets, val_packets
+                validation_packets_assigned += val_packets
+                test_packets_assigned += test_packets
 
             # Fallback to non-stratified-by-length split.
             if train_flow_ids is None or val_flow_ids is None or test_flow_ids is None:
                 try:
                     remaining_flow_ids, test_flow_ids = train_test_split(
-                        flow_ids, test_size=test_size, random_state=42
+                        flow_ids, test_size=test_size, random_state=random_state
                     )
                 except ValueError:
                     for fid in flow_ids:
@@ -1327,7 +1492,7 @@ def global_stratified_split_memory_optimized(
                 val_split_ratio = validation_size / (1.0 - test_size)
                 try:
                     train_flow_ids, val_flow_ids = train_test_split(
-                        remaining_flow_ids, test_size=val_split_ratio, random_state=42
+                        remaining_flow_ids, test_size=val_split_ratio, random_state=random_state
                     )
                 except ValueError:
                     train_flow_ids = remaining_flow_ids
@@ -1340,7 +1505,16 @@ def global_stratified_split_memory_optimized(
             for fid in test_flow_ids:
                 test_indices.extend(flow_map[fid])
     else:
-        for _, indices in tqdm(label_to_indices.items(), desc='Splitting indices'):
+        split_progress = tqdm(
+            label_to_indices.items(),
+            total=len(label_to_indices),
+            desc='[3/3] Split types',
+            unit='type',
+            dynamic_ncols=True,
+            disable=not show_progress,
+        )
+        for label, indices in split_progress:
+            split_progress.set_postfix_str(f"type={label}, rows={len(indices)}")
             try:
                 remaining_idx, test_idx = train_test_split(indices, test_size=test_size, random_state=42)
             except ValueError:
@@ -1378,7 +1552,16 @@ def global_stratified_split_memory_optimized(
     pd.DataFrame(columns=header).to_csv(test_path, index=False)
 
     with pd.read_csv(source_csv_path, dtype=str, chunksize=chunk_size) as reader:
-        for chunk in tqdm(reader, desc='Writing split files'):
+        write_progress = tqdm(
+            reader,
+            total=total_chunks,
+            desc='[3/3] Write splits',
+            unit='chunk',
+            dynamic_ncols=True,
+            disable=not show_progress,
+        )
+        for chunk in write_progress:
+            write_progress.set_postfix_str(f"type={_progress_types(chunk['label'])}")
             train_chunk = chunk[chunk.index.isin(train_indices_set)]
             val_chunk = chunk[chunk.index.isin(val_indices_set)]
             test_chunk = chunk[chunk.index.isin(test_indices_set)]
@@ -2201,7 +2384,7 @@ def consolidate_raw_csvs(input_dir: str, output_path: str):
         return
 
     # 定义我们想要保留的协议层前缀
-    PREFIXES_TO_KEEP = ('eth.', 'ip.', 'tcp.', 'tls.')
+    PREFIXES_TO_KEEP = ('capture.', 'eth.', 'ip.', 'tcp.', 'tls.')
     
     all_dfs: List[pd.DataFrame] = []
 
@@ -2264,7 +2447,12 @@ def consolidate_raw_csvs(input_dir: str, output_path: str):
     except Exception as e:
         print(f"\n保存总数据集时失败: {e}")
 
-def consolidate_raw_csvs_memory_optimized(input_dir: str, output_path: str):
+def consolidate_raw_csvs_memory_optimized(
+    input_dir: str,
+    output_path: str,
+    *,
+    show_progress: bool = True,
+):
     """
     【内存优化版】整合一个目录中的所有原始CSV文件。
     采用“两遍扫描，流式写入”的策略，以极低的内存开销处理大量数据。
@@ -2277,17 +2465,28 @@ def consolidate_raw_csvs_memory_optimized(input_dir: str, output_path: str):
         print(f"错误: 输入目录不存在 -> {input_dir}")
         return
         
-    all_files = [f for f in os.listdir(input_dir) if f.lower().endswith('.csv')]
+    all_files = sorted(f for f in os.listdir(input_dir) if f.lower().endswith('.csv'))
     if not all_files:
         print(f"错误: 在目录 {input_dir} 中未找到任何CSV文件。")
         return
 
-    PREFIXES_TO_KEEP = ('eth.', 'ip.', 'tcp.', 'tls.')
+    # capture.id is transient metadata used to namespace local tcp.stream
+    # values while building the global stream_id. It is dropped afterward.
+    PREFIXES_TO_KEEP = ('capture.', 'eth.', 'ip.', 'tcp.', 'tls.')
     
     # --- 第一遍扫描：确定全局Schema ---
     print(f"\n[Pass 1/2] 正在扫描 {len(all_files)} 个文件的表头以确定全局Schema...")
     universal_schema = {'label'} # 始终包含label列
-    for filename in tqdm(all_files, desc="Scanning Schemas"):
+    schema_progress = tqdm(
+        all_files,
+        total=len(all_files),
+        desc="[2/3] Scan type schemas",
+        unit="type",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    )
+    for filename in schema_progress:
+        schema_progress.set_postfix_str(f"type={os.path.splitext(filename)[0]}")
         file_path = os.path.join(input_dir, filename)
         try:
             # 只读第一行（表头）来获取列名，速度极快，内存占用极小
@@ -2310,7 +2509,17 @@ def consolidate_raw_csvs_memory_optimized(input_dir: str, output_path: str):
     pd.DataFrame(columns=final_columns).to_csv(output_path, index=False)
     
     global_row_counter = 0
-    for filename in tqdm(all_files, desc="Processing and Appending"):
+    merge_progress = tqdm(
+        all_files,
+        total=len(all_files),
+        desc="[2/3] Merge types",
+        unit="type",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    )
+    for filename in merge_progress:
+        current_type = os.path.splitext(filename)[0]
+        merge_progress.set_postfix_str(f"type={current_type}")
         file_path = os.path.join(input_dir, filename)
         try:
             df = pd.read_csv(file_path, dtype=str)
@@ -2327,6 +2536,7 @@ def consolidate_raw_csvs_memory_optimized(input_dir: str, output_path: str):
             num_rows = len(df)
             df_aligned['frame_num'] = range(global_row_counter + 1, global_row_counter + 1 + num_rows)
             global_row_counter += num_rows
+            merge_progress.set_postfix_str(f"type={current_type}, rows={num_rows}")
             
             # 4. 【核心】将处理好的数据【追加】到输出文件中，不写表头
             df_aligned.to_csv(output_path, mode='a', header=False, index=False)
@@ -2336,6 +2546,7 @@ def consolidate_raw_csvs_memory_optimized(input_dir: str, output_path: str):
     
     print(f"\n总数据集已成功保存到: {output_path}")
     print(f"总计处理了 {global_row_counter} 条记录。")
+    return {"type_count": len(all_files), "row_count": global_row_counter}
 
 def stratified_sample_dataframe(
     df: pd.DataFrame, 
@@ -3021,7 +3232,10 @@ def build_stream_id_from_five_tuple(
     output_csv_path: str,
     chunksize: int = 200000,
     drop_tcp_stream: bool = True,
-) -> None:
+    drop_capture_id: bool = True,
+    expected_total_rows: Optional[int] = None,
+    show_progress: bool = True,
+) -> Dict[str, int]:
     """
     Build a deterministic bidirectional flow id (`stream_id`) from five-tuple:
     (ip.src, ip.dst, tcp.srcport, tcp.dstport, ip.proto).
@@ -3048,7 +3262,22 @@ def build_stream_id_from_five_tuple(
         low_memory=False,
     )
 
-    for chunk in tqdm(reader, desc="Building stream_id"):
+    total_chunks = (
+        math.ceil(expected_total_rows / chunksize)
+        if expected_total_rows is not None and expected_total_rows > 0
+        else None
+    )
+    stream_progress = tqdm(
+        reader,
+        total=total_chunks,
+        desc="[2/3] Build stream_id",
+        unit="chunk",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    )
+    for chunk in stream_progress:
+        current_types = _progress_types(chunk['label']) if 'label' in chunk.columns else '-'
+        stream_progress.set_postfix_str(f"type={current_types}")
         src_ip = chunk['ip.src'].fillna('0').astype(str).str.lower().str.replace('0x', '', regex=False)
         dst_ip = chunk['ip.dst'].fillna('0').astype(str).str.lower().str.replace('0x', '', regex=False)
         src_port = chunk['tcp.srcport'].fillna('0').astype(str).str.lower().str.replace('0x', '', regex=False)
@@ -3061,7 +3290,15 @@ def build_stream_id_from_five_tuple(
 
         left = pd.Series(np.where(swap_mask, endpoint_b, endpoint_a), index=chunk.index)
         right = pd.Series(np.where(swap_mask, endpoint_a, endpoint_b), index=chunk.index)
-        flow_keys = (proto + '|' + left + '|' + right).tolist()
+        capture = (
+            chunk['capture.id'].fillna('').astype(str)
+            if 'capture.id' in chunk.columns
+            else pd.Series('', index=chunk.index, dtype=str)
+        )
+        # Final split identity is deliberately engine-independent. Tshark's
+        # tcp.stream and Native's bounded tracker have different lifecycle
+        # semantics, so neither may define the public flow id.
+        flow_keys = (capture + '|five|' + proto + '|' + left + '|' + right).tolist()
 
         stream_ids = []
         for key in flow_keys:
@@ -3076,6 +3313,8 @@ def build_stream_id_from_five_tuple(
 
         if drop_tcp_stream and 'tcp.stream' in chunk.columns:
             chunk.drop(columns=['tcp.stream'], inplace=True)
+        if drop_capture_id and 'capture.id' in chunk.columns:
+            chunk.drop(columns=['capture.id'], inplace=True)
 
         chunk.to_csv(
             output_csv_path,
@@ -3085,8 +3324,12 @@ def build_stream_id_from_five_tuple(
         )
         first_chunk = False
         total_rows += len(chunk)
+        stream_progress.set_postfix_str(
+            f"type={current_types}, rows={total_rows}, flows={len(flow_to_id)}"
+        )
 
     print(
         f"stream_id build complete. rows={total_rows}, "
         f"unique_flows={len(flow_to_id)}, output={output_csv_path}"
     )
+    return {"row_count": total_rows, "flow_count": len(flow_to_id)}

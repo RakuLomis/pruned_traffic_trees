@@ -1,0 +1,140 @@
+# Field-complete Tshark extractor config for the PTT TLS experiment.
+# The schema is fixed even when TLS 1.3 encryption makes certificate fields
+# unobservable; absent values stay empty and are reported by the audit.
+
+extractor:
+  engine: tshark_fields
+  fallback_engine: tshark_fields
+  field_contract: Data/pcap_field_contract_full_v2.yaml
+  strict_schema: true
+  write_audit_report: true
+  packet_limit_per_pcap: null
+  value_format: raw_hex
+  include_tls_x509: true
+  include_payload_stats: true
+
+fields:
+  core:
+    - frame.number
+    - frame.time_epoch
+    - frame.len
+    - label
+    - capture.id
+  ethernet:
+    - eth.dst
+    - eth.dst.lg
+    - eth.dst.ig
+    - eth.src
+    - eth.src.lg
+    - eth.src.ig
+    - eth.type
+  ip:
+    - ip.version
+    - ip.hdr_len
+    - ip.dsfield
+    - ip.dsfield.dscp
+    - ip.dsfield.ecn
+    - ip.len
+    - ip.id
+    - ip.flags
+    - ip.flags.rb
+    - ip.flags.df
+    - ip.flags.mf
+    - ip.frag_offset
+    - ip.ttl
+    - ip.proto
+    - ip.checksum
+    - ip.src
+    - ip.dst
+  tcp:
+    - tcp.srcport
+    - tcp.dstport
+    - tcp.stream
+    - tcp.seq
+    - tcp.seq_raw
+    - tcp.ack
+    - tcp.ack_raw
+    - tcp.hdr_len
+    - tcp.len
+    - tcp.pdu.size
+    - tcp.checksum
+    - tcp.urgent_pointer
+    - tcp.window_size
+    - tcp.window_size_value
+    - tcp.window_size_scalefactor
+    - tcp.flags
+    - tcp.flags.res
+    - tcp.flags.ae
+    - tcp.flags.cwr
+    - tcp.flags.ece
+    - tcp.flags.urg
+    - tcp.flags.syn
+    - tcp.flags.ack
+    - tcp.flags.fin
+    - tcp.flags.reset
+    - tcp.flags.push
+    - tcp.option_kind
+    - tcp.option_len
+    - tcp.options.mss
+    - tcp.options.mss_val
+    - tcp.options.wscale
+    - tcp.options.wscale.shift
+    - tcp.options.wscale.multiplier
+    - tcp.options.sack_perm
+    - tcp.options.sack_le
+    - tcp.options.sack_re
+    - tcp.options.timestamp
+    - tcp.options.timestamp.tsval
+    - tcp.options.timestamp.tsecr
+    - tcp.reassembled_segments
+  udp:
+    - udp.srcport
+    - udp.dstport
+    - udp.length
+  tls:
+    - tls.record.content_type
+    - tls.record.version
+    - tls.record.length
+    - tls.alert_message.level
+    - tls.alert_message.desc
+    - tls.handshake.type
+    - tls.handshake.length
+    - tls.handshake.version
+    - tls.handshake.random_time
+    - tls.handshake.session_id_length
+    - tls.handshake.cipher_suites_length
+    - tls.handshake.ciphersuite
+    - tls.handshake.comp_methods_length
+    - tls.handshake.comp_method
+    - tls.handshake.extensions_length
+    - tls.handshake.extension.type
+    - tls.handshake.extension.len
+    - tls.handshake.extensions_server_name_list_len
+    - tls.handshake.extensions_server_name_type
+    - tls.handshake.extensions_server_name_len
+    - tls.handshake.extensions_server_name
+    - tls.handshake.extensions_alpn_str
+    - tls.handshake.sig_hash_alg_len
+    - tls.handshake.sig_hash_alg
+    - tls.handshake.certificates_length
+    - tls.handshake.certificate_length
+    - tls.heartbeat_message.type
+    - tls.heartbeat_message.payload_length
+  tls_x509:
+    - tls.x509af.version
+    - tls.x509af.algorithm.id
+    - tls.x509if.oid
+    - tls.x509sat.printableString
+    - tls.x509af.notBefore
+    - tls.x509af.notAfter
+    - tls.x509ce.KeyUsage.digitalSignature
+    - tls.x509ce.KeyUsage.keyCertSign
+    - tls.x509ce.KeyUsage.cRLSign
+  flow_stats:
+    - flow.bytes_l3
+    - flow.l4_payload_len
+  custom:
+    - quic.is_long_header
+    - quic.version
+    - quic.packet_type
+    - vmess.marker
