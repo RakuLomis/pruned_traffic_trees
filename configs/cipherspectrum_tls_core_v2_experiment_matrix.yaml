@@ -1,0 +1,33 @@
+format_version: 1
+base_dataset: CipherSpectrum_tls_core_v2
+contract: Data/pcap_field_contract_tls_core_v3.yaml
+model_config: Data/fields_embedding_configs_v1.yaml
+reference_view_manifest: ./data/processed/reports/cstnet_tls_1.3_tls_core_v2_ablation_views/D2_manifest.json
+
+# CipherSpectrum has its own 41-class label universe. This matrix transfers
+# the CSTNET D2 field/model contract without reusing CSTNET's common-23 filter.
+common_23_labels: []
+
+views:
+  D2:
+    description: CipherSpectrum 41 classes with complete non-X509 TLS record/handshake fields
+    labels: all
+    field_profile: reference_view
+    # extension.type is an ordered multi-value fingerprint. CipherSpectrum has
+    # roughly 25% conditional OOV in validation/test, but those OOV rows are
+    # below 1% of all rows. Keep train-only vocabulary and use the model's OOV
+    # path instead of leaking evaluation tokens into training.
+    tls_eval_oov_max_rate: 0.30
+
+fixed_training_contract:
+  seeds: [42, 43, 44]
+  enabled_layers: [ip, tcp, tls]
+  virtual_sink: true
+  flow_pool_mode: max
+  packets_per_flow: 32
+  flows_per_batch: 32
+  use_ip_address: false
+  use_mac_address: false
+  use_port: false
+  drop_sni: true
+  drop_x509: true

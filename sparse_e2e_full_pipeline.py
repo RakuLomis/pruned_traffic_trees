@@ -4,7 +4,8 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
+import argparse
 import copy
 import json
 
@@ -15,13 +16,21 @@ import ngi_e2e_full_pipeline as e2e
 import ssl_distill_comparison as ssl
 from models.SparseProtocolTreeGAttention import SparseHierarchicalMoE
 from ssl_distill_comparison import set_seed, to_jsonable
+from utils.u1_config_resolver import (
+    DEFAULT_U1_CONFIG_PATH,
+    resolve_u1_settings,
+    write_stage_config_snapshots,
+)
 
 
 # ==============================
-# Global Editable Shortcuts
+# Global Editable Shortcuts (U1 Defaults)
+# Edit paths in `configs/unified_cross_dataset_u1_config.yaml` (`paths:` block)
 # ==============================
-GLOBAL_DATASET_NAME = "cstnet_tls_1.3"
+GLOBAL_U1_CONFIG_PATH = str(DEFAULT_U1_CONFIG_PATH.as_posix())
+GLOBAL_DATASET_NAME = "cstnet_tls_1.3_tls_core_v2"
 GLOBAL_ROOT_PATH = "./data/processed"
+GLOBAL_READY_CACHE_ROOT = "./data/processed/model_ready_cache"
 GLOBAL_CONFIG_PATH = "./Data/fields_embedding_configs_v1.yaml"
 GLOBAL_OUTPUT_ROOT = "./outputs"
 
@@ -43,16 +52,16 @@ USER_SETTINGS: Dict[str, Any] = {
     "vocab_path_override": None,
     "include_field_names": None,
     "include_label_names": None,
-    "dataset_backend": "csv",
+    "dataset_backend": "npz",
     "model_ready_cache_path": None,
-    "model_ready_cache_root": None,
+    "model_ready_cache_root": GLOBAL_READY_CACHE_ROOT,
     "model_ready_cache_policy": "require",
     "packet_selection_policy": "first_n",
     "model_ready_num_workers": None,
     "model_ready_static_batch_cache_size": 4,
     "model_ready_share_memory": True,
     "data_quality_audit_path": None,
-    "require_data_quality_audit": False,
+    "require_data_quality_audit": True,
     "require_clean_worktree": False,
     "output_root": GLOBAL_OUTPUT_ROOT,
     "resume_run_dir": GLOBAL_RESUME_RUN_DIR,
@@ -113,7 +122,17 @@ USER_SETTINGS: Dict[str, Any] = {
     "enable_layer_consistency": True,
     "layer_consistency_mode": "flow_presence",
     "layer_min_valid_flows": 2,
-    "stage_a_layer_pairs": None,
+    "stage_a_layer_pairs": [
+        {
+            "experts": ["tcp_core", "tls_record"],
+            "weight": 0.2,
+            "min_valid_flows": 2,
+            "presence_scope": "independent_flow",
+            "loss_mode": "flow_nt_xent",
+            "weight_schedule": "constant",
+            "warmup_epochs": 1,
+        }
+    ],
     "enable_stage_diagnostics": False,
     "gradient_diagnostics_every_n_epochs": 5,
     "gradient_diagnostics_batches": 1,
@@ -139,22 +158,22 @@ USER_SETTINGS: Dict[str, Any] = {
     # Sparse Distilled starts from Sparse Full by channel projection.
     "phase3_student_init_mode": "full_channel_projection",
     "enable_embedding_distill_phase3": False,
-    # Flow-level batching.
+    # Flow-level batching (U1 defaults).
     "enable_flow_centric_batching": True,
     "flow_micro_packets_per_flow": 32,
     "flow_macro_flows_per_batch": 32,
-    "enable_dynamic_flow_working_set": False,
+    "enable_dynamic_flow_working_set": True,
     "target_packets_per_device_batch": 1024,
     "target_effective_flows_per_update": 32,
     "min_physical_flows_per_batch": 2,
-    "stage_a_training_precision": "fp32",
+    "stage_a_training_precision": "bf16",
     "stage_a_optimizer_impl": "adamw",
     "stage_a_concat_ssl_views": False,
     "stage_a_concat_compact_dispatch": False,
     "stage_a_telemetry_every_n_epochs": 5,
     "stage_a_telemetry_batches_per_epoch": 1,
     "stage_a_empty_cache_every_n_epochs": 1,
-    "stage_a_checkpoint_every_n_epochs": 5,
+    "stage_a_checkpoint_every_n_epochs": 1,
     "stage_a_keep_recent_checkpoints": 2,
     "stage_a_resume_checkpoint_path": None,
     "stage_a_memory_guard_enabled": True,
@@ -171,11 +190,14 @@ USER_SETTINGS: Dict[str, Any] = {
     "drop_last_train_flow_batch": False,
     # Field masking: ETH disabled by enabled_layers; addresses/ports disabled
     # above; SNI and all X.509 certificate fields are outside this PTT scope.
+    # Field masking: ETH disabled by enabled_layers; addresses/ports disabled
+    # above; SNI and all X.509 certificate fields are outside this PTT scope.
+    # Dataset-specific drops (e.g., CSTNET `ip.id`) are injected automatically by U1 resolver.
     "drop_field_names": list(ssl.DEFAULT_DROP_FIELD_NAMES),
-    # First sparse full-pipeline version: train Lite-Balanced only by default.
+    # Paper main-table PTT-Lite defaults: d_L=20, pure logits KD (lambda_emb=0.0).
     "lite_phase_mode": "joint_kd",
     "lite_joint_d_lite_values": [20],
-    "lite_joint_lambda_emb_values": [0.05],
+    "lite_joint_lambda_emb_values": [0.0],
     "lite_variant_name_map": {
         16: "Sparse-Lite-Tiny",
         20: "Sparse-Lite-Balanced",
@@ -187,15 +209,15 @@ USER_SETTINGS: Dict[str, Any] = {
     "lite_joint_l1_epochs": 3,
     "lite_joint_l1_lr": 5e-4,
     "lite_joint_l1_use_logits_kd": False,
-    "lite_joint_l1_kd_alpha": 0.1,
+    "lite_joint_l1_kd_alpha": 0.10,
     "lite_joint_l2_epochs": 100,
     "lite_joint_l2_lr": 2e-4,
-    "lite_joint_kd_alpha": 0.2,
+    "lite_joint_kd_alpha": 0.10,
     "lite_joint_kd_temperature": 2.0,
     "lite_joint_weight_decay": 1e-4,
     "lite_select_mode": "fixed_config",
     "fixed_lite_d_lite": 20,
-    "fixed_lite_lambda_emb": 0.05,
+    "fixed_lite_lambda_emb": 0.0,
     "seed": 42,
     # Sparse execution knobs.
     "sparse_mask_mode": "presence_mask",
@@ -372,8 +394,13 @@ def attach_effective_flops(row: Dict[str, Any], active_ratio: Optional[float]) -
     return row
 
 
-def main() -> None:
-    cfg = build_sparse_cfg(USER_SETTINGS)
+def run_sparse_e2e_pipeline(
+    settings: Dict[str, Any],
+    *,
+    resolved_bundle: Optional[Mapping[str, Any]] = None,
+    dry_run_snapshots: bool = False,
+) -> Path:
+    cfg = build_sparse_cfg(settings)
     set_seed(cfg.seed, deterministic=False)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     run_root = ensure_sparse_run_root(cfg)
@@ -386,10 +413,55 @@ def main() -> None:
     for directory in (phase0_dir, phase1_dir, phase2_dir, phase3_dir, phase4_joint_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
+    phase0_preview_cfg = e2e.build_ssl_run_cfg(cfg, enable_embedding_distill=False)
+    phase3_preview_cfg = e2e.build_ssl_run_cfg(
+        cfg, enable_embedding_distill=cfg.enable_embedding_distill_phase3
+    )
+    phase3_preview_cfg.student_init_mode = str(cfg.phase3_student_init_mode)
+    phase3_preview_cfg.init_student_metadata_path = str(
+        phase3_dir / "student_init_projection_metadata.json"
+    )
+    bundle_for_snapshot = (
+        dict(resolved_bundle)
+        if resolved_bundle is not None
+        else {
+            "profile_id": "USER_SETTINGS",
+            "schema_version": 2,
+            "dataset_name": cfg.dataset_name,
+            "view_id": "custom",
+            "view_dir": None,
+            "u1_config_file": None,
+            "view_manifest_file": None,
+            "vocab_file": None,
+            "field_config_file": None,
+            "settings": settings,
+        }
+    )
+    snapshot_files = write_stage_config_snapshots(
+        run_root,
+        resolved_bundle=bundle_for_snapshot,
+        cfg=cfg,
+        phase0_run_cfg=phase0_preview_cfg,
+        phase3_run_cfg=phase3_preview_cfg,
+    )
+
     (run_root / "run_config.json").write_text(
-        json.dumps(to_jsonable({"config": asdict(cfg), "user_settings": USER_SETTINGS}), indent=2, ensure_ascii=False),
+        json.dumps(
+            to_jsonable(
+                {
+                    "config": asdict(cfg),
+                    "user_settings": settings,
+                    "config_snapshots": snapshot_files,
+                }
+            ),
+            indent=2,
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
+    if dry_run_snapshots:
+        print("[dry-run] wrote stage config snapshots under:", run_root / "config_snapshots")
+        return run_root
 
     full_stage_a_ckpt = Path(cfg.phase0_full_stage_a_ckpt_path) if cfg.phase0_full_stage_a_ckpt_path else None
     full_stage_b_ckpt = Path(cfg.phase0_full_ckpt_path) if cfg.phase0_full_ckpt_path else None
@@ -537,6 +609,7 @@ def main() -> None:
             "sparse_always_keep_experts": getattr(cfg, "sparse_always_keep_experts", None),
         },
         "artifacts": {
+            "config_snapshots_dir": str(run_root / "config_snapshots"),
             "phase0_sparse_full_ckpt": str(full_stage_b_ckpt),
             "phase1_ngi_csv": str(ngi_csv),
             "phase2_ptgd_spec": str(ptgd_spec),
@@ -550,6 +623,132 @@ def main() -> None:
     (run_root / "summary_all.json").write_text(json.dumps(to_jsonable(final_obj), indent=2, ensure_ascii=False), encoding="utf-8")
     release_phase_memory("after_sparse_pipeline_all")
     print("[done] sparse run_root:", run_root)
+    return run_root
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Unified U1 end-to-end training pipeline: PTT-Full -> PTG-D -> PTT-Distilled -> PTT-Lite."
+    )
+    parser.add_argument(
+        "--u1-config",
+        type=Path,
+        default=Path(GLOBAL_U1_CONFIG_PATH),
+        help="Path to unified U1 YAML config (default: configs/unified_cross_dataset_u1_config.yaml).",
+    )
+    parser.add_argument(
+        "--use-internal-settings",
+        action="store_true",
+        help="Use internal USER_SETTINGS dict directly instead of resolving --u1-config.",
+    )
+    parser.add_argument("--dataset", type=str, default=None, help="Dataset name or alias (e.g., cstnet_tls_1.3_tls_core_v2, CipherSpectrum_tls_core_v2).")
+    parser.add_argument("--view", type=str, default=None, help="Dataset view ID (default from U1 YAML: D2).")
+    parser.add_argument("--data-root", type=Path, default=None, help="Override relative data_root.")
+    parser.add_argument("--view-dir", type=Path, default=None, help="Override D2 view manifest directory.")
+    parser.add_argument("--ready-cache-root", type=Path, default=None, help="Override NPZ model-ready cache root.")
+    parser.add_argument("--ready-cache-path", type=Path, default=None, help="Explicit ready cache directory.")
+    parser.add_argument("--output-root", type=Path, default=None, help="Override output root directory.")
+    parser.add_argument("--dataset-backend", choices=["npz", "csv", "auto"], default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--topk-per-expert", type=int, default=None)
+    parser.add_argument("--d-lite", type=int, default=None)
+    parser.add_argument("--lambda-emb", type=float, default=None)
+    parser.add_argument("--kd-alpha", type=float, default=None)
+    parser.add_argument("--stage-a-epochs", type=int, default=None)
+    parser.add_argument("--stage-b-epochs", type=int, default=None)
+    parser.add_argument("--lite-l1-epochs", type=int, default=None)
+    parser.add_argument("--lite-l2-epochs", type=int, default=None)
+    parser.add_argument("--resume-run-dir", type=Path, default=None)
+    parser.add_argument("--phase0-ckpt", type=Path, default=None)
+    parser.add_argument("--phase0-stage-a-ckpt", type=Path, default=None)
+    parser.add_argument("--phase0-ngi-csv", type=Path, default=None)
+    parser.add_argument("--phase2-ptgd-spec", type=Path, default=None)
+    parser.add_argument("--phase3-ckpt", type=Path, default=None)
+    parser.add_argument("--no-require-audit", action="store_true", help="Disable strict data quality audit preflight (for synthetic/custom data).")
+    parser.add_argument("--dry-run-snapshots", action="store_true", help="Resolve U1 config, write stage config snapshots, and exit.")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    cli_overrides: Dict[str, Any] = {}
+    if args.seed is not None:
+        cli_overrides["seed"] = int(args.seed)
+    if args.topk_per_expert is not None:
+        cli_overrides["topk_per_expert"] = int(args.topk_per_expert)
+    if args.d_lite is not None:
+        cli_overrides["fixed_lite_d_lite"] = int(args.d_lite)
+        cli_overrides["lite_joint_d_lite_values"] = [int(args.d_lite)]
+    if args.lambda_emb is not None:
+        cli_overrides["fixed_lite_lambda_emb"] = float(args.lambda_emb)
+        cli_overrides["lite_joint_lambda_emb_values"] = [float(args.lambda_emb)]
+    if args.kd_alpha is not None:
+        cli_overrides["lite_joint_kd_alpha"] = float(args.kd_alpha)
+        cli_overrides["kd_alpha"] = float(args.kd_alpha)
+    if args.stage_a_epochs is not None:
+        cli_overrides["stage_a_epochs"] = int(args.stage_a_epochs)
+    if args.stage_b_epochs is not None:
+        cli_overrides["stage_b_epochs"] = int(args.stage_b_epochs)
+    if args.lite_l1_epochs is not None:
+        cli_overrides["lite_joint_l1_epochs"] = int(args.lite_l1_epochs)
+    if args.lite_l2_epochs is not None:
+        cli_overrides["lite_joint_l2_epochs"] = int(args.lite_l2_epochs)
+    if args.resume_run_dir is not None:
+        cli_overrides["resume_run_dir"] = args.resume_run_dir.as_posix()
+    if args.phase0_ckpt is not None:
+        cli_overrides["phase0_full_ckpt_path"] = args.phase0_ckpt.as_posix()
+    if args.phase0_stage_a_ckpt is not None:
+        cli_overrides["phase0_full_stage_a_ckpt_path"] = args.phase0_stage_a_ckpt.as_posix()
+    if args.phase0_ngi_csv is not None:
+        cli_overrides["phase0_ngi_csv_path"] = args.phase0_ngi_csv.as_posix()
+    if args.phase2_ptgd_spec is not None:
+        cli_overrides["phase2_ptgd_spec_path"] = args.phase2_ptgd_spec.as_posix()
+    if args.phase3_ckpt is not None:
+        cli_overrides["phase3_distilled_ckpt_path"] = args.phase3_ckpt.as_posix()
+
+    if args.use_internal_settings:
+        settings = copy.deepcopy(USER_SETTINGS)
+        if args.dataset is not None:
+            settings["dataset_name"] = args.dataset
+        if args.data_root is not None:
+            settings["root_path"] = args.data_root.as_posix()
+        if args.ready_cache_root is not None:
+            settings["model_ready_cache_root"] = args.ready_cache_root.as_posix()
+        if args.ready_cache_path is not None:
+            settings["model_ready_cache_path"] = args.ready_cache_path.as_posix()
+        if args.output_root is not None:
+            settings["output_root"] = args.output_root.as_posix()
+        if args.dataset_backend is not None:
+            settings["dataset_backend"] = args.dataset_backend
+        if args.no_require_audit:
+            settings["require_data_quality_audit"] = False
+        settings.update(cli_overrides)
+        run_sparse_e2e_pipeline(
+            settings,
+            resolved_bundle=None,
+            dry_run_snapshots=bool(args.dry_run_snapshots),
+        )
+        return
+
+    resolved = resolve_u1_settings(
+        u1_config_path=args.u1_config,
+        dataset_name=args.dataset,
+        view_id_override=args.view,
+        data_root_override=args.data_root,
+        view_dir_override=args.view_dir,
+        ready_cache_root_override=args.ready_cache_root,
+        ready_cache_path_override=args.ready_cache_path,
+        output_root_override=args.output_root,
+        dataset_backend_override=args.dataset_backend,
+        require_audit_override=(False if args.no_require_audit else None),
+        allow_missing_view_manifest=bool(args.no_require_audit),
+        extra_overrides=cli_overrides,
+    )
+    run_sparse_e2e_pipeline(
+        dict(resolved["settings"]),
+        resolved_bundle=resolved,
+        dry_run_snapshots=bool(args.dry_run_snapshots),
+    )
 
 
 if __name__ == "__main__":

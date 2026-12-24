@@ -36,22 +36,24 @@ from utils.dataframe_tools import protocol_tree, add_root_layer
 from utils.flow_batch_components import FlowCentricBatchSampler, aggregate_logits_by_flow_tensor
 from utils.metrics import calculate_metrics
 from utils.model_state import adapt_gat_state_keys
+from utils.unified_data_contract import (
+    build_unified_dataloaders,
+    resolve_available_schema_fields,
+    resolve_effective_vocab_path,
+)
 
 # ==============================
 # Global Editable Shortcuts
 # ==============================
-GLOBAL_DATASET_NAME = "cstnet_tls_1.3"
+GLOBAL_DATASET_NAME = "cstnet_tls_1.3_tls_core_v2"
 GLOBAL_ROOT_PATH = "./data/processed"
 GLOBAL_CONFIG_PATH = "./Data/fields_embedding_configs_v1.yaml"
 GLOBAL_OUTPUT_ROOT = "./outputs"
 # Set these to existing paths only when intentionally resuming/reusing artifacts.
 # Keeping them as None makes a fresh full -> PTG-d -> distilled -> lite run.
 GLOBAL_RESUME_RUN_DIR = None
-# GLOBAL_PHASE0_FULL_CKPT = None
-# GLOBAL_PHASE0_FULL_STAGE_A_CKPT = None
-
-GLOBAL_PHASE0_FULL_CKPT = "./outputs/cstnet_tls_1.3/e2e_run/phase0_full/phase0_full/best_stage_b_val_f1.pth"
-GLOBAL_PHASE0_FULL_STAGE_A_CKPT = "./outputs/cstnet_tls_1.3/e2e_run/phase0_full/phase0_full/best_stage_a_val_f1.pth"
+GLOBAL_PHASE0_FULL_CKPT = None
+GLOBAL_PHASE0_FULL_STAGE_A_CKPT = None
 GLOBAL_PHASE0_NGI_CSV = None
 
 
@@ -230,7 +232,7 @@ class E2EConfig:
 
     lite_phase_mode: str = "joint_kd"  # joint_kd | path_pruning_old | both
     lite_joint_d_lite_values: Tuple[int, ...] = (20,)
-    lite_joint_lambda_emb_values: Tuple[float, ...] = (0.05,)
+    lite_joint_lambda_emb_values: Tuple[float, ...] = (0.0,)
     lite_variant_name_map: Dict[int, str] = None
     lite_joint_student_init_mode: str = "distilled_channel_projection"
     lite_joint_normalize_embeddings: bool = False
@@ -238,15 +240,15 @@ class E2EConfig:
     lite_joint_l1_epochs: int = 3
     lite_joint_l1_lr: float = 5e-4
     lite_joint_l1_use_logits_kd: bool = False
-    lite_joint_l1_kd_alpha: float = 0.1
+    lite_joint_l1_kd_alpha: float = 0.10
     lite_joint_l2_epochs: int = 100
     lite_joint_l2_lr: float = 2e-4
-    lite_joint_kd_alpha: float = 0.2
+    lite_joint_kd_alpha: float = 0.10
     lite_joint_kd_temperature: float = 2.0
     lite_joint_weight_decay: float = 1e-4
     lite_select_mode: str = "fixed_config"  # fixed_config | best_f1
     fixed_lite_d_lite: int = 20
-    fixed_lite_lambda_emb: float = 0.05
+    fixed_lite_lambda_emb: float = 0.0
 
     lite_epochs: int = 30
     lite_lr: float = 5e-4
@@ -919,12 +921,9 @@ def select_topk_fields_with_fallback(
 
 
 def build_ptgd_from_ngi(cfg: E2EConfig, ngi_csv_path: Path, out_dir: Path) -> Tuple[Path, Path]:
-    split_dir = Path(cfg.root_path) / "datasets_split" / cfg.dataset_name
-    train_csv = split_dir / "train_set.csv"
-    df_head = pd.read_csv(train_csv, dtype=str, nrows=1)
-    df_head, dropped_columns = drop_configured_fields_from_dataframe(df_head, cfg.drop_field_names)
+    effective_fields, dropped_columns = resolve_available_schema_fields(cfg)
     blocked_fields = set(configured_drop_fields(cfg.drop_field_names))
-    csv_fields = set(df_head.columns.tolist()).difference(blocked_fields)
+    csv_fields = set(effective_fields).difference(blocked_fields)
     with open(cfg.config_path, "r", encoding="utf-8") as f:
         emb_cfg = yaml.safe_load(f).get("field_embedding_config", {})
     physical_fields = set(emb_cfg.keys()).intersection(csv_fields).difference(blocked_fields)
@@ -1049,65 +1048,17 @@ def ensure_label_columns(df: pd.DataFrame, label_to_id: Dict[str, int]) -> pd.Da
     return out
 
 
-def build_distilled_dataloaders(cfg: E2EConfig, distilled_spec_path: str):
-    split_dir = Path(cfg.root_path) / "datasets_split" / cfg.dataset_name
-    train_df_raw = pd.read_csv(split_dir / "train_set.csv", dtype=str)
-    val_df_raw = pd.read_csv(split_dir / "validation_set.csv", dtype=str) if (split_dir / "validation_set.csv").exists() else pd.DataFrame()
-    test_df_raw = pd.read_csv(split_dir / "test_set.csv", dtype=str)
-    train_df_raw, train_dropped = drop_configured_fields_from_dataframe(train_df_raw, cfg.drop_field_names)
-    val_df_raw, val_dropped = drop_configured_fields_from_dataframe(val_df_raw, cfg.drop_field_names)
-    test_df_raw, test_dropped = drop_configured_fields_from_dataframe(test_df_raw, cfg.drop_field_names)
-    dropped_meta = {"train": train_dropped, "validation": val_dropped, "test": test_dropped}
-    if any(dropped_meta.values()):
-        print(f"[schema-drop] removed configured fields before distilled data build: {dropped_meta}")
-    label_to_id = build_label_mapping(train_df_raw, val_df_raw, test_df_raw)
-    train_df = ensure_label_columns(train_df_raw, label_to_id)
-    val_df = ensure_label_columns(val_df_raw, label_to_id) if len(val_df_raw) else pd.DataFrame()
-    test_df = ensure_label_columns(test_df_raw, label_to_id)
-    num_classes = int(max(2, len(label_to_id)))
-
-    vocab_path = str(Path(cfg.root_path) / "categorical_vocabs" / f"{cfg.dataset_name}_vocabs.yaml")
-    ds_kwargs = dict(
-        config_path=cfg.config_path,
-        vocab_path=vocab_path,
-        enabled_layers=list(cfg.enabled_layers),
-        use_flow_features=False,
-        use_ip_address=cfg.use_ip_address,
-        use_mac_address=cfg.use_mac_address,
-        use_port=cfg.use_port,
-        backbone_mode="expert_local",
-        enable_virtual_sink=True,
-        virtual_sink_name=cfg.sink_name,
-        obfuscation_config=None,
-        distilled_graph_spec_path=distilled_spec_path,
-    )
-    train_ds = GNNTrafficDataset(train_df, **ds_kwargs)
-    val_ds = GNNTrafficDataset(val_df, **ds_kwargs) if len(val_df) else None
-    test_ds = GNNTrafficDataset(test_df, **ds_kwargs)
-    gen = torch.Generator()
-    gen.manual_seed(cfg.seed)
-    common_loader_kwargs: Dict[str, Any] = {
-        "num_workers": int(cfg.num_workers),
-        "pin_memory": torch.cuda.is_available(),
-        "worker_init_fn": seed_worker,
-        "persistent_workers": (cfg.persistent_workers and cfg.num_workers > 0),
-        "generator": gen,
-    }
-    if cfg.num_workers > 0:
-        common_loader_kwargs["prefetch_factor"] = int(cfg.prefetch_factor)
-    train_sampler = FlowCentricBatchSampler(train_ds.flow_ids, packets_per_flow=cfg.flow_micro_packets_per_flow, flows_per_batch=cfg.flow_macro_flows_per_batch, shuffle_flows=True, drop_last=False)
-    train_loader = DataLoader(train_ds, batch_sampler=train_sampler, collate_fn=train_ds.collate_from_index, **common_loader_kwargs)
-    val_loader = None
-    if val_ds is not None:
-        val_sampler = FlowCentricBatchSampler(val_ds.flow_ids, packets_per_flow=cfg.flow_micro_packets_per_flow, flows_per_batch=cfg.flow_macro_flows_per_batch, shuffle_flows=False, drop_last=False)
-        val_loader = DataLoader(val_ds, batch_sampler=val_sampler, collate_fn=val_ds.collate_from_index, **common_loader_kwargs)
-    test_sampler = FlowCentricBatchSampler(test_ds.flow_ids, packets_per_flow=cfg.flow_micro_packets_per_flow, flows_per_batch=cfg.flow_macro_flows_per_batch, shuffle_flows=False, drop_last=False)
-    test_loader = DataLoader(test_ds, batch_sampler=test_sampler, collate_fn=test_ds.collate_from_index, **common_loader_kwargs)
-    return train_ds, train_loader, val_loader, test_loader, num_classes
+def build_distilled_dataloaders(
+    cfg: E2EConfig,
+    distilled_spec_path: Optional[str],
+    *,
+    eval_only: bool = False,
+):
+    return build_unified_dataloaders(cfg, distilled_spec_path, eval_only=eval_only)
 
 
 def load_distilled_teacher_model(cfg: E2EConfig, train_ds: GNNTrafficDataset, num_classes: int, device: torch.device, ckpt_path: Path) -> HierarchicalMoE:
-    vocab_path = str(Path(cfg.root_path) / "categorical_vocabs" / f"{cfg.dataset_name}_vocabs.yaml")
+    vocab_path = str(resolve_effective_vocab_path(cfg))
     model = HierarchicalMoE(
         config_path=cfg.config_path,
         vocab_path=vocab_path,
@@ -1304,7 +1255,7 @@ def evaluate_lite_flow(
     for batch in dataloader:
         batch = move_batch_to_device(batch, device)
         batch = maybe_drop_fields_from_batch(batch, drop_field_names=drop_fields)
-        any_key = next(iter(batch.keys()))
+        any_key = next(k for k, v in batch.items() if hasattr(v, "y"))
         labels = batch[any_key].y
         flow_ids = batch.get("flow_ids", None)
         logits_s = model(batch)
@@ -1355,7 +1306,7 @@ def train_lite_path_one(
         for batch in train_loader:
             batch = move_batch_to_device(batch, device)
             batch = maybe_drop_fields_from_batch(batch, drop_field_names=list(cfg.drop_field_names))
-            any_key = next(iter(batch.keys()))
+            any_key = next(k for k, v in batch.items() if hasattr(v, "y"))
             labels = batch[any_key].y
             flow_ids = batch.get("flow_ids", None)
             logits_s = lite(batch)
@@ -1688,7 +1639,7 @@ def build_lite_joint_student(
     d_lite: int,
     device: torch.device,
 ) -> HierarchicalMoE:
-    vocab_path = str(Path(cfg.root_path) / "categorical_vocabs" / f"{cfg.dataset_name}_vocabs.yaml")
+    vocab_path = str(resolve_effective_vocab_path(cfg))
     return HierarchicalMoE(
         config_path=cfg.config_path,
         vocab_path=vocab_path,

@@ -187,7 +187,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare non-materialized D0-D3 TLS ablation views.")
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument(
-        "--matrix", type=Path, default=Path("plan/cstnet_tls_core_v2_experiment_matrix.yaml")
+        "--matrix", type=Path, default=Path("configs/cstnet_tls_core_v2_experiment_matrix.yaml")
+    )
+    parser.add_argument(
+        "--reference-view-manifest",
+        type=Path,
+        default=None,
+        help="Optional override for reference_view_manifest in cross-dataset matrices.",
     )
     parser.add_argument("--lean-reference-split", type=Path, required=True)
     parser.add_argument("--old-reference-split", type=Path, required=True)
@@ -195,6 +201,12 @@ def main() -> None:
     parser.add_argument("--chunksize", type=int, default=100_000)
     args = parser.parse_args()
 
+    matrix_path = args.matrix
+    if not matrix_path.is_file():
+        fallback_matrix = Path("configs") / matrix_path.name
+        if fallback_matrix.is_file():
+            matrix_path = fallback_matrix
+    args.matrix = matrix_path
     matrix = yaml.safe_load(args.matrix.read_text(encoding="utf-8"))
     dataset = str(matrix["base_dataset"])
     split_dir = args.data_root / "datasets_split" / dataset
@@ -218,10 +230,23 @@ def main() -> None:
     common_labels = {str(label) for label in matrix["common_23_labels"]}
     training_contract = dict(matrix["fixed_training_contract"])
     reference_view_path = (
-        Path(matrix["reference_view_manifest"])
-        if matrix.get("reference_view_manifest")
-        else None
+        args.reference_view_manifest
+        if args.reference_view_manifest is not None
+        else (
+            Path(matrix["reference_view_manifest"])
+            if matrix.get("reference_view_manifest")
+            else None
+        )
     )
+    if reference_view_path is not None and not reference_view_path.is_file():
+        fallback_ref = (
+            args.data_root
+            / "reports"
+            / "cstnet_tls_1.3_tls_core_v2_ablation_views"
+            / "D2_manifest.json"
+        )
+        if fallback_ref.is_file():
+            reference_view_path = fallback_ref
     reference_fields = None
     if reference_view_path is not None:
         reference_view = json.loads(reference_view_path.read_text(encoding="utf-8"))
@@ -341,9 +366,11 @@ def main() -> None:
             # The NPZ backend requires an explicit mapping so class ids cannot
             # depend on split scan order or on labels added after this audit.
             "include_label_names": sorted(target_labels),
-            "vocab_path": str(vocab_path.resolve()),
+            "vocab_path": vocab_path.as_posix(),
+            "vocab_filename": vocab_path.name,
             "vocabulary_fingerprint": _fingerprint(vocab_path),
-            "field_config_path": str(view_config_path.resolve()),
+            "field_config_path": view_config_path.as_posix(),
+            "field_config_filename": view_config_path.name,
             "field_config_fingerprint": _fingerprint(view_config_path),
             "missing_fields": missing_fields,
             "train_nonempty_counts": train_nonempty_counts,

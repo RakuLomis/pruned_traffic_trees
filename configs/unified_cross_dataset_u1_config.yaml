@@ -1,13 +1,29 @@
-schema_version: 1
+schema_version: 2
 profile_id: U1-Conservative
 status: recommended_cross_dataset_baseline
 purpose: >-
-  One RTX 4060 Ti 16 GiB profile that can train CSTNET and CipherSpectrum
-  without concatenating the two SSL views or changing the legacy grouped
-  execution semantics.
+  Unified cross-dataset configuration for PTT-Full, PTT-Distilled, and PTT-Lite
+  on CSTNET-TLS1.3 and CipherSpectrum under a single RTX 4060 Ti 16 GiB profile,
+  using NPZ model-ready caches, D2 view manifests, and paper main-table defaults.
+
+# ==============================================================================
+# Editable Relative Paths (Single source of truth for local data/cache/output)
+# You can edit `paths:` directly or override via CLI flags (`--data-root`, etc.).
+# ==============================================================================
+paths:
+  data_root: ./data/processed
+  model_ready_cache_root: ./data/processed/model_ready_cache
+  views_root: ./data/processed/reports
+  output_root: ./outputs
+  field_config_path: ./Data/fields_embedding_configs_v1.yaml
+  field_contract_path: ./Data/pcap_field_contract_tls_core_v3.yaml
 
 model:
   view: D2
+  enabled_layers:
+    - ip
+    - tcp
+    - tls
   active_experts:
     - ip
     - tcp_core
@@ -15,11 +31,13 @@ model:
     - tls_handshake
     - tls_record
   enable_virtual_sink: true
+  sink_name: __VIRTUAL_SINK__
   use_ip_address: false
   use_mac_address: false
   use_port: false
   excluded_protocol_groups:
     - tls_x509
+  flow_pool_mode: max
 
 fields:
   common_drop_fields:
@@ -36,19 +54,26 @@ fields:
   dataset_drop_fields:
     cstnet_tls_1.3_tls_core_v2:
       - ip.id
+    cstnet_tls_1.3:
+      - ip.id
     CipherSpectrum_tls_core_v2: []
+    CipherSpectrum: []
   note: >-
-    CipherSpectrum retains ip.id so its result remains comparable with the
-    existing formal baseline. Drop ip.id in both datasets for a future strict
-    cross-dataset feature-parity study.
+    CSTNET drops ip.id to prevent sequential IPID shortcut leakage; CipherSpectrum
+    retains ip.id so its result remains comparable with the formal baseline.
 
 stage_a:
   epochs: 100
   selection_policy: fixed_last
+  ssl_objective_version: ssl_fixed_last_flow_presence_v3
   ssl_objective:
     mask_semantics: zero_legacy
+    mask_ratio: 0.30
+    enable_sink_edge_drop: true
+    sink_drop_prob: 0.10
     temperature: 0.2
     instance_weight: 1.0
+    layer_consistency_mode: flow_presence
     layer_pairs:
       - experts: [tcp_core, tls_record]
         weight: 0.2
@@ -63,6 +88,7 @@ stage_a:
   training_precision: bf16
   optimizer_impl: adamw
   learning_rate: 0.001
+  stage_a2_lr_factor: 0.05
   weight_decay: 0.0001
   concat_ssl_views: false
   concat_compact_dispatch: false
@@ -76,10 +102,60 @@ stage_b:
   weight_decay: 0.0001
   effective_flow_logit_aggregation: mean_logits
 
+compression:
+  topk_per_expert: 5
+  plusk_backbone_ancestors: true
+  remove_root: true
+  keep_sink: true
+  teacher_hidden_dim: 128
+  student_hidden_dim: 32
+  num_heads: 4
+  dropout_rate: 0.1
+  phase3_student_init_mode: full_channel_projection
+  enable_embedding_distill_phase3: false
+  lite:
+    phase_mode: joint_kd
+    d_lite: 20
+    d_lite_candidates: [20]
+    lambda_emb: 0.0
+    lambda_emb_candidates: [0.0]
+    student_init_mode: distilled_channel_projection
+    normalize_embeddings: false
+    l1_mode: head_only
+    l1_epochs: 3
+    l1_lr: 0.0005
+    l1_use_logits_kd: false
+    l1_kd_alpha: 0.10
+    l2_epochs: 100
+    l2_lr: 0.0002
+    kd_temperature: 2.0
+    default_kd_alpha: 0.10
+    dataset_kd_alpha:
+      cstnet_tls_1.3_tls_core_v2: 0.10
+      cstnet_tls_1.3: 0.10
+      CipherSpectrum_tls_core_v2: 0.05
+      CipherSpectrum: 0.05
+    weight_decay: 0.0001
+
+sparse_execution:
+  mask_mode: presence_mask
+  dispatch_mode: grouped
+  renormalize_weights: false
+  always_keep_experts:
+    - ip
+    - tcp_core
+  collect_runtime_stats_train: false
+  collect_runtime_stats_eval: true
+  collect_runtime_stats_cpu_bench: false
+
 data:
   backend: npz
   cache_policy: require
   packet_selection_policy: first_n
+  require_data_quality_audit: true
+  flow_centric_batching: true
+  packets_per_flow: 32
+  flows_per_batch: 32
   dynamic_flow_working_set: true
   target_packets_per_device_batch: 1024
   target_effective_flows_per_update: 32
@@ -90,6 +166,8 @@ data:
   prefetch_factor: 2
 
 runtime:
+  seeds: [42, 43, 44]
+  default_seed: 42
   deterministic_algorithms: false
   collect_sparse_runtime_stats: false
   stage_a_empty_cache_every_n_epochs: 1
@@ -114,23 +192,19 @@ runtime:
 
 datasets:
   cstnet_tls_1.3_tls_core_v2:
-    root_path: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data
-    view_dir: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data\reports\cstnet_tls_1.3_tls_core_v2_ablation_views
+    aliases: [cstnet_tls_1.3, cstnet]
+    root_path: ./data/processed
+    view_dir: ./data/processed/reports/cstnet_tls_1.3_tls_core_v2_ablation_views
+    matrix_config: ./configs/cstnet_tls_core_v2_experiment_matrix.yaml
     ready_cache_fingerprint: a16ebc5bffad36083766f01a531dae3d6fc422d5298f2b91ffb133df27d6c1b2
-    validated_reference:
-      test_macro_f1_mean: 0.8839364449
-      stage_a_steps_per_second_mean: 4.9368774542
-      stage_a_peak_reserved_gib_mean: 6.549
-      source: artifacts/cstnet_d2_a0_b0_m2_drop_ip_id_formal
+    lite_kd_alpha: 0.10
   CipherSpectrum_tls_core_v2:
-    root_path: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data
-    view_dir: F:\Program\VSCode\MyGit\TrafficData\preprocessed_data\reports\CipherSpectrum_tls_core_v2_ablation_views
+    aliases: [CipherSpectrum, cipherspectrum]
+    root_path: ./data/processed
+    view_dir: ./data/processed/reports/CipherSpectrum_tls_core_v2_ablation_views
+    matrix_config: ./configs/cipherspectrum_tls_core_v2_experiment_matrix.yaml
     ready_cache_fingerprint: e631073fd47c75deb0e66507fe2a1efcdcfab12016d33e1319590becc377aa4b
-    validated_reference:
-      test_macro_f1_seed42: 0.9251883030
-      non_concat_stage_a_steps_per_second: 4.6130505671
-      non_concat_stage_a_peak_reserved_gib: 6.939
-      source: artifacts/cipherspectrum_d2_a0_b0_formal
+    lite_kd_alpha: 0.05
 
 cli_contract:
   required_flags:

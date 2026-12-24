@@ -18,11 +18,13 @@ from models.ProtocolTreeGAttention_le import HierarchicalMoE
 from ngi_e2e_full_pipeline import (
     E2EConfig,
     build_distilled_dataloaders,
+    initialize_lite_from_distilled as _ngi_initialize_lite_from_distilled,
     load_distilled_teacher_model,
     maybe_float,
     safe_div,
 )
 from ssl_distill_comparison import (
+    DEFAULT_DROP_FIELD_NAMES,
     estimate_hierarchical_moe_flops,
     maybe_drop_fields_from_batch,
     move_batch_to_device,
@@ -32,6 +34,7 @@ from ssl_distill_comparison import (
 )
 from utils.flow_batch_components import aggregate_logits_by_flow_tensor
 from utils.metrics import calculate_metrics
+from utils.unified_data_contract import resolve_effective_vocab_path
 
 
 @dataclass
@@ -41,14 +44,25 @@ class LiteJointKDConfig:
     distilled_ckpt_path: Optional[str] = None
     ptgd_spec_path: Optional[str] = None
 
-    dataset_name: str = "cstnet_tls_1.3"
+    dataset_name: str = "cstnet_tls_1.3_tls_core_v2"
     root_path: str = "./data/processed"
     config_path: str = "./Data/fields_embedding_configs_v1.yaml"
+    vocab_path_override: Optional[str] = None
+    include_field_names: Optional[Tuple[str, ...]] = None
+    include_label_names: Optional[Tuple[str, ...]] = None
+    dataset_backend: str = "npz"
+    model_ready_cache_path: Optional[str] = None
+    model_ready_cache_root: Optional[str] = "./data/processed/model_ready_cache"
+    model_ready_cache_policy: str = "require"
+    packet_selection_policy: str = "first_n"
+    data_quality_audit_path: Optional[str] = None
+    require_data_quality_audit: bool = False
+    ssl_mask_semantics: str = "zero_legacy"
     enabled_layers: Tuple[str, ...] = ("ip", "tcp", "tls")
     use_ip_address: bool = False
     use_mac_address: bool = False
     use_port: bool = False
-    drop_field_names: Tuple[str, ...] = ("tls.handshake.extensions_server_name",)
+    drop_field_names: Tuple[str, ...] = DEFAULT_DROP_FIELD_NAMES
 
     num_heads: int = 4
     dropout_rate: float = 0.1
@@ -97,17 +111,17 @@ class LiteJointKDConfig:
 
 
 USER_SETTINGS: Dict[str, Any] = {
-    "run_dir": "./outputs/cstnet_tls_1.3/e2e_run",
+    "run_dir": "./outputs/cstnet_tls_1.3_tls_core_v2/sparse_e2e_full_pipeline",
     "distilled_ckpt_path": None,
     "ptgd_spec_path": None,
-    "dataset_name": "cstnet_tls_1.3",
+    "dataset_name": "cstnet_tls_1.3_tls_core_v2",
     "root_path": "./data/processed",
     "config_path": "./Data/fields_embedding_configs_v1.yaml",
     "enabled_layers": ["ip", "tcp", "tls"],
     "use_ip_address": False,
     "use_mac_address": False,
     "use_port": False,
-    "drop_field_names": ["tls.handshake.extensions_server_name"],
+    "drop_field_names": [*DEFAULT_DROP_FIELD_NAMES, "ip.id"],
     "num_heads": 4,
     "dropout_rate": 0.1,
     "distilled_hidden_dim": 32,
@@ -155,6 +169,10 @@ def build_cfg(settings: Dict[str, Any]) -> LiteJointKDConfig:
         cfg.enabled_layers = tuple(str(x) for x in cfg.enabled_layers)
     if isinstance(cfg.drop_field_names, list):
         cfg.drop_field_names = tuple(str(x) for x in cfg.drop_field_names)
+    if isinstance(cfg.include_field_names, list):
+        cfg.include_field_names = tuple(str(x) for x in cfg.include_field_names)
+    if isinstance(cfg.include_label_names, list):
+        cfg.include_label_names = tuple(str(x) for x in cfg.include_label_names)
     if isinstance(cfg.student_init_modes, list):
         cfg.student_init_modes = tuple(str(x) for x in cfg.student_init_modes)
     if isinstance(cfg.lambda_emb_sweep_values, list):
@@ -278,6 +296,18 @@ def make_base_cfg(cfg: LiteJointKDConfig, hidden_dim: int) -> E2EConfig:
     base.dataset_name = cfg.dataset_name
     base.root_path = cfg.root_path
     base.config_path = cfg.config_path
+    base.vocab_path_override = cfg.vocab_path_override
+    base.include_field_names = cfg.include_field_names
+    base.include_label_names = cfg.include_label_names
+    base.dataset_backend = cfg.dataset_backend
+    base.model_ready_cache_path = cfg.model_ready_cache_path
+    base.model_ready_cache_root = cfg.model_ready_cache_root
+    base.model_ready_cache_policy = cfg.model_ready_cache_policy
+    base.packet_selection_policy = cfg.packet_selection_policy
+    base.data_quality_audit_path = cfg.data_quality_audit_path
+    base.require_data_quality_audit = cfg.require_data_quality_audit
+    base.ssl_mask_semantics = cfg.ssl_mask_semantics
+    base.drop_field_names = cfg.drop_field_names
     base.enabled_layers = cfg.enabled_layers
     base.use_ip_address = cfg.use_ip_address
     base.use_mac_address = cfg.use_mac_address
@@ -390,91 +420,8 @@ def initialize_lite_from_distilled(
     teacher: HierarchicalMoE,
     projector: ExpertLinearProjector,
 ) -> Dict[str, Any]:
-    """Initialize a narrower Lite model by selecting high-energy teacher channels."""
-    d_teacher = int(teacher.hidden_dim)
-    d_lite = int(student.hidden_dim)
-    if d_lite > d_teacher:
-        raise ValueError(f"Lite hidden dim {d_lite} cannot exceed teacher hidden dim {d_teacher}.")
-    if list(student.gnn_expert_names) != list(teacher.gnn_expert_names):
-        raise ValueError("Student and teacher expert paths differ; channel projection requires matching paths.")
-
-    hidden_scores = compute_hidden_channel_scores(teacher)
-    hidden_idx = _topk_indices(hidden_scores, d_lite)
-    teacher_heads = int(next(iter(teacher.experts.values())).conv1.heads)
-    lite_heads = int(next(iter(student.experts.values())).conv1.heads)
-    if teacher_heads != lite_heads:
-        raise ValueError("Student and teacher must use the same GAT head count.")
-    teacher_head_idx = _expanded_head_indices(hidden_idx, d_teacher, teacher_heads)
-    parameter_device = next(teacher.parameters()).device
-    hidden_idx_device = hidden_idx.to(parameter_device)
-    teacher_head_idx_device = teacher_head_idx.to(parameter_device)
-
-    with torch.no_grad():
-        _copy_exact_shape_parameters(student, teacher)
-        for name in student.gnn_expert_names:
-            lite_expert = student.experts[name]
-            teacher_expert = teacher.experts[name]
-            lite_expert.abstract_node_embeddings.weight.copy_(
-                teacher_expert.abstract_node_embeddings.weight[:, hidden_idx_device]
-            )
-            lite_expert.align_norm.weight.copy_(teacher_expert.align_norm.weight[hidden_idx_device])
-            lite_expert.align_norm.bias.copy_(teacher_expert.align_norm.bias[hidden_idx_device])
-            for aligner_name, lite_aligner in lite_expert.aligners.items():
-                teacher_aligner = teacher_expert.aligners[aligner_name]
-                lite_aligner.weight.copy_(teacher_aligner.weight[hidden_idx_device, :])
-                lite_aligner.bias.copy_(teacher_aligner.bias[hidden_idx_device])
-
-            lite_expert.conv1.att_src.copy_(teacher_expert.conv1.att_src[:, :, hidden_idx_device])
-            lite_expert.conv1.att_dst.copy_(teacher_expert.conv1.att_dst[:, :, hidden_idx_device])
-            lite_expert.conv1.bias.copy_(teacher_expert.conv1.bias[teacher_head_idx_device])
-            lite_expert.conv1.lin.weight.copy_(
-                teacher_expert.conv1.lin.weight[teacher_head_idx_device][:, hidden_idx_device]
-            )
-
-            lite_expert.conv2.att_src.copy_(teacher_expert.conv2.att_src[:, :, hidden_idx_device])
-            lite_expert.conv2.att_dst.copy_(teacher_expert.conv2.att_dst[:, :, hidden_idx_device])
-            lite_expert.conv2.bias.copy_(teacher_expert.conv2.bias[hidden_idx_device])
-            lite_expert.conv2.lin.weight.copy_(
-                teacher_expert.conv2.lin.weight[hidden_idx_device][:, teacher_head_idx_device]
-            )
-
-        num_experts = int(student.num_total_experts)
-        gate_hidden_idx = _topk_indices(
-            teacher.gating_network[0].weight.detach().float().cpu().pow(2).sum(dim=1)
-            + teacher.gating_network[2].weight.detach().float().cpu().pow(2).sum(dim=0),
-            int(student.gating_network[0].out_features),
-        )
-        gate_input_idx = torch.cat([hidden_idx + path_idx * d_teacher for path_idx in range(num_experts)])
-        gate_hidden_idx_device = gate_hidden_idx.to(parameter_device)
-        gate_input_idx_device = gate_input_idx.to(parameter_device)
-        student.gating_network[0].weight.copy_(teacher.gating_network[0].weight[gate_hidden_idx_device][:, gate_input_idx_device])
-        student.gating_network[0].bias.copy_(teacher.gating_network[0].bias[gate_hidden_idx_device])
-        student.gating_network[2].weight.copy_(teacher.gating_network[2].weight[:, gate_hidden_idx_device])
-        student.gating_network[2].bias.copy_(teacher.gating_network[2].bias)
-
-        agg_hidden_idx = _topk_indices(
-            teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=1)
-            + teacher.aggregator[4].weight.detach().float().cpu().pow(2).sum(dim=0),
-            int(student.aggregator[1].out_features),
-        )
-        agg_hidden_idx_device = agg_hidden_idx.to(parameter_device)
-        student.aggregator[0].weight.copy_(teacher.aggregator[0].weight[hidden_idx_device])
-        student.aggregator[0].bias.copy_(teacher.aggregator[0].bias[hidden_idx_device])
-        student.aggregator[1].weight.copy_(teacher.aggregator[1].weight[agg_hidden_idx_device][:, hidden_idx_device])
-        student.aggregator[1].bias.copy_(teacher.aggregator[1].bias[agg_hidden_idx_device])
-        student.aggregator[4].weight.copy_(teacher.aggregator[4].weight[:, agg_hidden_idx_device])
-        student.aggregator[4].bias.copy_(teacher.aggregator[4].bias)
-        initialize_projectors_from_channel_map(projector, hidden_idx)
-
-    return {
-        "method": "distilled_channel_projection",
-        "teacher_hidden_dim": d_teacher,
-        "student_hidden_dim": d_lite,
-        "selected_hidden_channels": [int(x) for x in hidden_idx.tolist()],
-        "hidden_channel_scores": [float(x) for x in hidden_scores.tolist()],
-        "selected_gate_hidden_channels": [int(x) for x in gate_hidden_idx.tolist()],
-        "selected_aggregator_hidden_channels": [int(x) for x in agg_hidden_idx.tolist()],
-    }
+    """Initialize a narrower Lite model by delegating to PyG-version-safe channel projection."""
+    return _ngi_initialize_lite_from_distilled(student, teacher, projector)
 
 
 def embedding_kd_loss(
@@ -505,7 +452,7 @@ def build_student(
     d_lite: int,
     device: torch.device,
 ) -> HierarchicalMoE:
-    vocab_path = str(Path(cfg.root_path) / "categorical_vocabs" / f"{cfg.dataset_name}_vocabs.yaml")
+    vocab_path = str(resolve_effective_vocab_path(cfg))
     return HierarchicalMoE(
         config_path=cfg.config_path,
         vocab_path=vocab_path,
@@ -517,6 +464,7 @@ def build_student(
         num_heads=cfg.num_heads,
         dropout_rate=cfg.dropout_rate,
         expert_gate_noise_std=0.0,
+        ssl_mask_semantics=cfg.ssl_mask_semantics,
     ).to(device)
 
 

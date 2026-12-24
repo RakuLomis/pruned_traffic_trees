@@ -1,0 +1,59 @@
+format_version: 1
+base_dataset: cstnet_tls_1.3_tls_core_v2
+contract: Data/pcap_field_contract_tls_core_v3.yaml
+model_config: Data/fields_embedding_configs_v1.yaml
+common_23_labels:
+  - gitlab.com
+  - goat.com
+  - grammarly.com
+  - gravatar.com
+  - huanqiu.com
+  - huawei.com
+  - hubspot.com
+  - huya.com
+  - ibm.com
+  - icloud.com
+  - ieee.org
+  - instagram.com
+  - iqiyi.com
+  - jb51.net
+  - jd.com
+  - kugou.com
+  - leetcode-cn.com
+  - media.net
+  - mi.com
+  - microsoft.com
+  - mozilla.org
+  - msn.com
+  - notion.so
+
+views:
+  D0:
+    description: 23 common classes with the new-E0 lean field surface
+    labels: common_23
+    field_profile: lean_reference
+  D1:
+    description: 23 common classes with fields shared by old E0 and TLS core v2
+    labels: common_23
+    field_profile: old_e0_common
+  D2:
+    description: 23 common classes with complete TLS record/handshake fields
+    labels: common_23
+    field_profile: tls_core_full
+  D3:
+    description: 26 classes with complete TLS record/handshake fields
+    labels: all
+    field_profile: tls_core_full
+
+fixed_training_contract:
+  seeds: [42, 43, 44]
+  enabled_layers: [ip, tcp, tls]
+  virtual_sink: true
+  flow_pool_mode: max
+  packets_per_flow: 32
+  flows_per_batch: 32
+  use_ip_address: false
+  use_mac_address: false
+  use_port: false
+  drop_sni: true
+  drop_x509: true
