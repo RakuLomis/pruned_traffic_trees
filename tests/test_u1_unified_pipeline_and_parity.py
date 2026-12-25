@@ -168,6 +168,9 @@ def test_p0_1_u1_resolver_and_stage_snapshots(tmp_path: Path) -> None:
     assert s["fixed_lite_d_lite"] == 20
     assert s["fixed_lite_lambda_emb"] == 0.0
     assert s["lite_joint_kd_alpha"] == pytest.approx(0.10)
+    assert s["eval_every_n_epochs"] == 1
+    assert s["stage_a_epochs"] == 100
+    assert s["phase3_stage_a_epochs"] == 0
     assert s["stage_a_layer_pairs"][0]["experts"] == ["tcp_core", "tls_record"]
 
     # CipherSpectrum retains ip.id and uses paper default lambda_KD = 0.05
@@ -399,3 +402,92 @@ def test_p0_4_three_model_standalone_eval_and_cpu_benchmark(tmp_path: Path) -> N
     assert list(bench_df["hidden_dim"]) == [128, 32, 20]
     assert (bench_df["latency_p50_ms"] > 0).all()
     assert (bench_df["throughput_flows_per_sec"] > 0).all()
+
+
+def test_phase3_projection_skips_unanchored_stage_a_washout_and_supports_kd(tmp_path: Path) -> None:
+    data_root, view_dir, cache_root, _ = _create_synthetic_u1_workspace(tmp_path)
+    out_root = tmp_path / "outputs"
+
+    # 1) Verify snapshot separation: Phase 0 runs 100 Stage-A epochs, Phase 3 runs 0 Stage-A epochs
+    snap_roots = u1_cli.main(
+        [
+            "snapshots",
+            "--u1-config",
+            (REPO_ROOT / DEFAULT_U1_CONFIG_PATH).as_posix(),
+            "--dataset",
+            "cstnet_tls_1.3_tls_core_v2",
+            "--data-root",
+            data_root.as_posix(),
+            "--view-dir",
+            view_dir.as_posix(),
+            "--ready-cache-root",
+            cache_root.as_posix(),
+            "--output-root",
+            out_root.as_posix(),
+        ]
+    )
+    snap_dir = snap_roots[0] / "config_snapshots"
+    p0_snap = json.loads((snap_dir / "phase0_full_config.json").read_text(encoding="utf-8"))
+    p3_snap = json.loads((snap_dir / "phase3_distilled_config.json").read_text(encoding="utf-8"))
+    assert p0_snap["run_config"]["stage_a_epochs"] == 100
+    assert p0_snap["run_config"]["eval_every_n_epochs"] == 1
+    assert p3_snap["phase3_stage_a_epochs"] == 0
+    assert p3_snap["run_config"]["stage_a_epochs"] == 0
+
+    # Random-init ablation fallback still runs full Stage A when phase3_stage_a_epochs is None
+    random_cfg = e2e.build_cfg(
+        {
+            "stage_a_epochs": 77,
+            "phase3_student_init_mode": "random",
+            "enable_embedding_distill_phase3": False,
+            "phase3_stage_a_epochs": None,
+        }
+    )
+    assert e2e.resolve_phase3_stage_a_epochs(random_cfg) == 77
+
+    # 2) Run mini E2E with phase3_stage_a_epochs=0 and phase3_kd_alpha=0.10
+    resolved = resolve_u1_settings(
+        u1_config_path=REPO_ROOT / DEFAULT_U1_CONFIG_PATH,
+        dataset_name="cstnet_tls_1.3_tls_core_v2",
+        data_root_override=data_root,
+        view_dir_override=view_dir,
+        ready_cache_root_override=cache_root,
+        output_root_override=out_root,
+        extra_overrides={
+            "num_workers": 0,
+            "persistent_workers": False,
+            "stage_a_epochs": 1,
+            "stage_b_epochs": 1,
+            "phase3_stage_a_epochs": 0,
+            "phase3_kd_alpha": 0.10,
+            "lite_joint_l1_epochs": 1,
+            "lite_joint_l2_epochs": 1,
+            "topk_per_expert": 1,
+            "stage_a_training_precision": "fp32",
+        },
+    )
+    import sparse_e2e_full_pipeline as sparse_e2e
+
+    e2e_dir = sparse_e2e.run_sparse_e2e_pipeline(
+        dict(resolved["settings"]),
+        resolved_bundle=resolved,
+    )
+    p0_sel = json.loads(
+        (e2e_dir / "phase0_sparse_full" / "phase0_sparse_full" / "stage_a_selection.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    p3_sel = json.loads(
+        (
+            e2e_dir
+            / "phase3_sparse_distilled"
+            / "phase3_sparse_distilled"
+            / "stage_a_selection.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert p0_sel["selected_epoch"] == 1
+    assert p3_sel["selected_epoch"] == 0
+    assert p3_sel["stage_b_reload_verified"] is True
+    comp_df = pd.read_csv(e2e_dir / "comparison_summary.csv")
+    assert len(comp_df) == 3
+    assert comp_df["f1_macro"].notna().all()

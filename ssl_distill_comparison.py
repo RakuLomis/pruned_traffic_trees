@@ -3686,7 +3686,13 @@ def train_supervised_flow_stage_b(
     optimizer_impl: str = "adamw",
     profile_warmup_steps: int = 0,
     profile_measured_steps: int = 0,
+    kd_alpha: float = 0.0,
+    kd_temperature: float = 2.0,
 ) -> Dict[str, Any]:
+    if not np.isfinite(float(kd_alpha)) or not (0.0 <= float(kd_alpha) <= 1.0):
+        raise ValueError("kd_alpha must be finite and in [0.0, 1.0]")
+    if not np.isfinite(float(kd_temperature)) or float(kd_temperature) <= 0.0:
+        raise ValueError("kd_temperature must be finite and positive")
     normalized_l2_sp_groups = validate_stage_b_finetune_config(
         epochs=epochs,
         head_gate_warmup_epochs=head_gate_warmup_epochs,
@@ -3813,6 +3819,7 @@ def train_supervised_flow_stage_b(
     completed_flows = 0
     cuda_timer = StageACudaTimer(device, profile_warmup_steps, profile_measured_steps, marks=STAGE_B_TIMING_MARKS)
     need_embedding_distill = teacher_model is not None and float(lambda_emb) > 0.0
+    need_logits_kd = teacher_model is not None and float(kd_alpha) > 0.0
 
     for epoch in range(int(max(0, epochs))):
         stage_b_phase, active_stage_b_groups, trainable_parameter_count = (
@@ -3919,7 +3926,46 @@ def train_supervised_flow_stage_b(
                 loader_wait_started_at = time.perf_counter()
                 continue
 
-            loss_supervised = F.cross_entropy(flow_logits, flow_labels)
+            loss_ce = F.cross_entropy(flow_logits, flow_labels)
+            teacher_logits = None
+            if need_logits_kd or need_embedding_distill:
+                if teacher_collate_fn is not None and "__indices__" in batch:
+                    idx_tensor = batch["__indices__"]
+                    idx_list = [int(x) for x in idx_tensor.detach().cpu().tolist()]
+                    teacher_in = teacher_collate_fn(idx_list)
+                    teacher_in = move_batch_to_device(teacher_in, device)
+                else:
+                    teacher_in = batch
+                teacher_in = maybe_drop_fields_from_batch(teacher_in, drop_field_names=drop_field_names)
+                with torch.no_grad():
+                    if need_embedding_distill:
+                        teacher_logits, _, teacher_exp = teacher_model(
+                            teacher_in, return_expert_embeddings=True
+                        )
+                    else:
+                        teacher_logits, _ = teacher_model(
+                            teacher_in, return_expert_embeddings=False
+                        )
+            if need_logits_kd and teacher_logits is not None:
+                teacher_flow_logits, _, _ = aggregate_logits_by_flow_tensor(
+                    packet_logits=teacher_logits,
+                    packet_labels=labels,
+                    flow_ids=flow_ids,
+                    num_classes=num_classes,
+                    method="mean_logits",
+                )
+                kd_t = max(float(kd_temperature), 1e-6)
+                loss_kd = (
+                    F.kl_div(
+                        F.log_softmax(flow_logits / kd_t, dim=1),
+                        F.softmax(teacher_flow_logits.detach() / kd_t, dim=1),
+                        reduction="batchmean",
+                    )
+                    * (kd_t * kd_t)
+                )
+                loss_supervised = (1.0 - float(kd_alpha)) * loss_ce + float(kd_alpha) * loss_kd
+            else:
+                loss_supervised = loss_ce
             loss = loss_supervised
             loss_l2_sp = torch.zeros_like(loss_supervised)
             l2_sp_group_values: Dict[str, torch.Tensor] = {}
@@ -3981,17 +4027,7 @@ def train_supervised_flow_stage_b(
                     )
                 loss = loss + effective_tcp_anchor_weight * loss_tcp_anchor
             loss_emb = torch.zeros((), device=loss.device, dtype=loss.dtype)
-            if need_embedding_distill:
-                if teacher_collate_fn is not None and "__indices__" in batch:
-                    idx_tensor = batch["__indices__"]
-                    idx_list = [int(x) for x in idx_tensor.detach().cpu().tolist()]
-                    teacher_in = teacher_collate_fn(idx_list)
-                    teacher_in = move_batch_to_device(teacher_in, device)
-                else:
-                    teacher_in = batch
-                teacher_in = maybe_drop_fields_from_batch(teacher_in, drop_field_names=drop_field_names)
-                with torch.no_grad():
-                    _, _, teacher_exp = teacher_model(teacher_in, return_expert_embeddings=True)
+            if need_embedding_distill and teacher_exp is not None:
                 loss_emb = embedding_distill_loss_mse(student_exp, teacher_exp, projector=projector)
                 loss = loss + float(lambda_emb) * loss_emb
             cuda_timer.mark("loss")
@@ -4330,6 +4366,8 @@ class RunConfig:
     stage_b_route_anchor_weight: float = 0.0
     stage_b_route_anchor_tolerance: float = 0.05
     stage_b_record_group_drift_every_n_epochs: int = 5
+    stage_b_kd_alpha: float = 0.0
+    stage_b_kd_temperature: float = 2.0
     temperature: float = 0.2
     lambda_inst: float = 1.0
     lambda_layer: float = 0.2
@@ -5067,28 +5105,40 @@ def run_single_experiment(
     teacher_model_b: Optional[HierarchicalMoE] = None
     projector: Optional[ExpertProjectorMLP] = None
     teacher_train_collate_fn = None
-    if is_distilled_run and cfg.enable_embedding_distill and teacher_stage_a_ckpt is not None and teacher_stage_a_ckpt.exists():
+    need_stage_b_logits_kd = is_distilled_run and float(cfg.stage_b_kd_alpha) > 0.0
+    need_stage_a_emb_distill = (
+        is_distilled_run
+        and cfg.enable_embedding_distill
+        and teacher_stage_a_ckpt is not None
+        and teacher_stage_a_ckpt.exists()
+    )
+    if need_stage_a_emb_distill or (
+        need_stage_b_logits_kd
+        and teacher_stage_b_ckpt is not None
+        and teacher_stage_b_ckpt.exists()
+    ):
         teacher_train_dataset = make_dataset("train", train_df, None)
         teacher_train_collate_fn = teacher_train_dataset.collate_from_index
         full_graphs = build_full_expert_graphs_for_flops(train_dataset)
-        teacher_model_a = HierarchicalMoE(
-            config_path=cfg.config_path,
-            vocab_path=str(vocab_path),
-            num_classes=num_classes,
-            expert_graph_info=full_graphs,
-            use_flow_features=False,
-            num_flow_features=0,
-            hidden_dim=cfg.teacher_hidden_dim,
-            num_heads=cfg.num_heads,
-            dropout_rate=cfg.dropout_rate,
-            expert_gate_noise_std=0.0,
-            ssl_mask_semantics=cfg.ssl_mask_semantics,
-        ).to(device)
-        obj_a = torch.load(teacher_stage_a_ckpt, map_location=device)
-        teacher_model_a.load_state_dict(obj_a.get("model_state_dict", obj_a), strict=True)
-        teacher_model_a.eval()
-        for p in teacher_model_a.parameters():
-            p.requires_grad = False
+        if need_stage_a_emb_distill:
+            teacher_model_a = HierarchicalMoE(
+                config_path=cfg.config_path,
+                vocab_path=str(vocab_path),
+                num_classes=num_classes,
+                expert_graph_info=full_graphs,
+                use_flow_features=False,
+                num_flow_features=0,
+                hidden_dim=cfg.teacher_hidden_dim,
+                num_heads=cfg.num_heads,
+                dropout_rate=cfg.dropout_rate,
+                expert_gate_noise_std=0.0,
+                ssl_mask_semantics=cfg.ssl_mask_semantics,
+            ).to(device)
+            obj_a = torch.load(teacher_stage_a_ckpt, map_location=device)
+            teacher_model_a.load_state_dict(obj_a.get("model_state_dict", obj_a), strict=True)
+            teacher_model_a.eval()
+            for p in teacher_model_a.parameters():
+                p.requires_grad = False
 
         teacher_model_b = teacher_model_a
         if teacher_stage_b_ckpt is not None and teacher_stage_b_ckpt.exists():
@@ -5111,12 +5161,13 @@ def run_single_experiment(
             for p in teacher_model_b.parameters():
                 p.requires_grad = False
 
-        teacher_experts = sorted(list(model.gnn_expert_names))
-        projector = ExpertProjectorMLP(
-            expert_names=teacher_experts,
-            student_dim=cfg.student_hidden_dim,
-            teacher_dim=cfg.teacher_hidden_dim,
-        ).to(device)
+        if cfg.enable_embedding_distill:
+            teacher_experts = sorted(list(model.gnn_expert_names))
+            projector = ExpertProjectorMLP(
+                expert_names=teacher_experts,
+                student_dim=cfg.student_hidden_dim,
+                teacher_dim=cfg.teacher_hidden_dim,
+            ).to(device)
 
     sink_meta = build_sink_metadata(train_dataset.expert_graphs, sink_name=cfg.virtual_sink_name)
     stage_a_initial_parameters = (
@@ -5620,6 +5671,8 @@ def run_single_experiment(
         optimizer_impl=cfg.stage_a_optimizer_impl,
         profile_warmup_steps=cfg.stage_b_profile_warmup_steps,
         profile_measured_steps=cfg.stage_b_profile_measured_steps,
+        kd_alpha=(cfg.stage_b_kd_alpha if is_distilled_run else 0.0),
+        kd_temperature=cfg.stage_b_kd_temperature,
     )
     if stage_a_selected_parameters is not None:
         stage_b_info["parameter_drift_from_stage_a"] = relative_parameter_drift(

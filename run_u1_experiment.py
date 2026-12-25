@@ -40,6 +40,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--d-lite", type=int, default=None)
     parser.add_argument("--lambda-emb", type=float, default=None)
     parser.add_argument("--kd-alpha", type=float, default=None)
+    parser.add_argument("--eval-every-n-epochs", type=int, default=None)
+    parser.add_argument("--phase3-stage-a-epochs", type=int, default=None)
+    parser.add_argument("--phase3-warmup-epochs", type=int, default=None)
+    parser.add_argument("--phase3-kd-alpha", type=float, default=None)
     parser.add_argument("--cpu-threads", type=int, default=None)
     parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--bench-steps", type=int, default=None)
@@ -67,6 +71,14 @@ def main(argv: Optional[Sequence[str]] = None) -> List[Path]:
             if args.kd_alpha is not None:
                 overrides["lite_joint_kd_alpha"] = float(args.kd_alpha)
                 overrides["kd_alpha"] = float(args.kd_alpha)
+            if args.eval_every_n_epochs is not None:
+                overrides["eval_every_n_epochs"] = int(args.eval_every_n_epochs)
+            if args.phase3_stage_a_epochs is not None:
+                overrides["phase3_stage_a_epochs"] = int(args.phase3_stage_a_epochs)
+            if args.phase3_warmup_epochs is not None:
+                overrides["phase3_head_gate_warmup_epochs"] = int(args.phase3_warmup_epochs)
+            if args.phase3_kd_alpha is not None:
+                overrides["phase3_kd_alpha"] = float(args.phase3_kd_alpha)
             if args.run_dir is not None and len(seeds) == 1:
                 overrides["resume_run_dir"] = args.run_dir.as_posix()
             if args.full_ckpt is not None:

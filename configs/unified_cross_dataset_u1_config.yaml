@@ -96,7 +96,7 @@ stage_a:
 
 stage_b:
   epochs: 100
-  eval_every_n_epochs: 5
+  eval_every_n_epochs: 1
   optimizer_impl: adamw
   learning_rate: 0.0005
   weight_decay: 0.0001
@@ -113,6 +113,10 @@ compression:
   dropout_rate: 0.1
   phase3_student_init_mode: full_channel_projection
   enable_embedding_distill_phase3: false
+  phase3_stage_a_epochs: 0
+  phase3_head_gate_warmup_epochs: 0
+  phase3_kd_alpha: 0.0
+  phase3_kd_temperature: 2.0
   lite:
     phase_mode: joint_kd
     d_lite: 20
@@ -211,7 +215,7 @@ cli_contract:
     - --views D2
     - --stage-a-epochs 100
     - --stage-b-epochs 100
-    - --eval-every-n-epochs 5
+    - --eval-every-n-epochs 1
     - --stage-a-selection-policy fixed_last
     - --layer-consistency-mode flow_presence
     - --stage-a-layer-pair tcp_core,tls_record,0.2,2,independent_flow,flow_nt_xent,constant,1

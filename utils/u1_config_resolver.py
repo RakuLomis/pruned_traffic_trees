@@ -362,7 +362,7 @@ def resolve_u1_settings(
         # Stage A & Stage B training contract (U1)
         "stage_a_epochs": int(stage_a_cfg.get("epochs", 100)),
         "stage_b_epochs": int(stage_b_cfg.get("epochs", 100)),
-        "eval_every_n_epochs": int(stage_b_cfg.get("eval_every_n_epochs", 5)),
+        "eval_every_n_epochs": int(stage_b_cfg.get("eval_every_n_epochs", 1)),
         "stage_a_selection_policy": str(stage_a_cfg.get("selection_policy", "fixed_last")),
         "ssl_objective_version": str(
             stage_a_cfg.get("ssl_objective_version", "ssl_fixed_last_flow_presence_v3")
@@ -400,6 +400,29 @@ def resolve_u1_settings(
         "enable_embedding_distill_phase3": bool(
             comp_cfg.get("enable_embedding_distill_phase3", False)
         ),
+        "phase3_stage_a_epochs": (
+            int(comp_cfg["phase3_stage_a_epochs"])
+            if comp_cfg.get("phase3_stage_a_epochs") is not None
+            else (
+                0
+                if str(comp_cfg.get("phase3_student_init_mode", "full_channel_projection"))
+                in {"full_channel_projection", "direct"}
+                and not bool(comp_cfg.get("enable_embedding_distill_phase3", False))
+                else int(stage_a_cfg.get("epochs", 100))
+            )
+        ),
+        "phase3_head_gate_warmup_epochs": (
+            int(comp_cfg["phase3_head_gate_warmup_epochs"])
+            if comp_cfg.get("phase3_head_gate_warmup_epochs") is not None
+            else 0
+        ),
+        "phase3_stage_b_lr": (
+            float(comp_cfg["phase3_stage_b_lr"])
+            if comp_cfg.get("phase3_stage_b_lr") is not None
+            else None
+        ),
+        "phase3_kd_alpha": float(comp_cfg.get("phase3_kd_alpha", 0.0)),
+        "phase3_kd_temperature": float(comp_cfg.get("phase3_kd_temperature", 2.0)),
         # Data & dynamic working set (U1)
         "enable_flow_centric_batching": bool(data_cfg.get("flow_centric_batching", True)),
         "flow_micro_packets_per_flow": int(data_cfg.get("packets_per_flow", 32)),
@@ -602,6 +625,12 @@ def write_stage_config_snapshots(
             "hidden_dim": int(cfg.student_hidden_dim),
             "student_init_mode": str(cfg.phase3_student_init_mode),
             "enable_embedding_distill": bool(cfg.enable_embedding_distill_phase3),
+            "phase3_stage_a_epochs": int(phase3_run_cfg.stage_a_epochs),
+            "phase3_head_gate_warmup_epochs": int(
+                phase3_run_cfg.stage_b_head_gate_warmup_epochs
+            ),
+            "phase3_kd_alpha": float(phase3_run_cfg.stage_b_kd_alpha),
+            "phase3_kd_temperature": float(phase3_run_cfg.stage_b_kd_temperature),
             "sparse_runtime": sparse_runtime,
             "run_config": asdict(phase3_run_cfg),
         },

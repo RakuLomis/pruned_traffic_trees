@@ -195,8 +195,14 @@ def main() -> None:
         default=None,
         help="Optional override for reference_view_manifest in cross-dataset matrices.",
     )
-    parser.add_argument("--lean-reference-split", type=Path, required=True)
-    parser.add_argument("--old-reference-split", type=Path, required=True)
+    parser.add_argument("--lean-reference-split", type=Path, default=None)
+    parser.add_argument("--old-reference-split", type=Path, default=None)
+    parser.add_argument(
+        "--views",
+        nargs="+",
+        default=None,
+        help="Optional subset of view IDs to generate (e.g., D2 D3). Defaults to all views in matrix.",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--chunksize", type=int, default=100_000)
     args = parser.parse_args()
@@ -223,10 +229,20 @@ def main() -> None:
     contract = load_field_contract(contract_path)
     model_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["field_embedding_config"]
     base_header = set(pd.read_csv(files["train"], nrows=0).columns)
-    lean_path = args.lean_reference_split / "train_set.csv"
-    old_path = args.old_reference_split / "train_set.csv"
-    lean_header = set(pd.read_csv(lean_path, nrows=0).columns)
-    old_header = set(pd.read_csv(old_path, nrows=0).columns)
+    selected_views = (
+        {vid: matrix["views"][vid] for vid in args.views}
+        if args.views
+        else dict(matrix["views"])
+    )
+    needed_profiles = {str(spec["field_profile"]) for spec in selected_views.values()}
+    lean_path = (args.lean_reference_split / "train_set.csv") if args.lean_reference_split is not None else None
+    old_path = (args.old_reference_split / "train_set.csv") if args.old_reference_split is not None else None
+    if "lean_reference" in needed_profiles and (lean_path is None or not lean_path.is_file()):
+        raise ValueError("--lean-reference-split is required when generating lean_reference views (e.g. D0).")
+    if "old_e0_common" in needed_profiles and (old_path is None or not old_path.is_file()):
+        raise ValueError("--old-reference-split is required when generating old_e0_common views (e.g. D1).")
+    lean_header = set(pd.read_csv(lean_path, nrows=0).columns) if (lean_path is not None and lean_path.is_file()) else set()
+    old_header = set(pd.read_csv(old_path, nrows=0).columns) if (old_path is not None and old_path.is_file()) else set()
     common_labels = {str(label) for label in matrix["common_23_labels"]}
     training_contract = dict(matrix["fixed_training_contract"])
     reference_view_path = (
@@ -255,6 +271,11 @@ def main() -> None:
         }
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    references_meta: dict[str, Any] = {}
+    if lean_path is not None and lean_path.is_file():
+        references_meta["lean"] = _fingerprint(lean_path)
+    if old_path is not None and old_path.is_file():
+        references_meta["old_e0"] = _fingerprint(old_path)
     summary: dict[str, Any] = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "dataset": dataset,
@@ -262,12 +283,12 @@ def main() -> None:
         "matrix": _fingerprint(args.matrix),
         "contract": {**_fingerprint(contract_path), "fingerprint": contract.fingerprint},
         "model_config": _fingerprint(config_path),
-        "references": {"lean": _fingerprint(lean_path), "old_e0": _fingerprint(old_path)},
+        "references": references_meta,
         "views": {},
     }
     if reference_view_path is not None:
         summary["references"]["view_manifest"] = _fingerprint(reference_view_path)
-    for view_id, spec in matrix["views"].items():
+    for view_id, spec in selected_views.items():
         labels = common_labels if spec["labels"] == "common_23" else None
         fields = _profile_fields(
             str(spec["field_profile"]),

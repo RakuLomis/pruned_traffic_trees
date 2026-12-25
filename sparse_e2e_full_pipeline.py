@@ -91,7 +91,7 @@ USER_SETTINGS: Dict[str, Any] = {
     "prefetch_factor": 2,
     "stage_a_epochs": 100,
     "stage_b_epochs": 100,
-    "eval_every_n_epochs": 5,
+    "eval_every_n_epochs": 1,
     "stage_a_selection_policy": "fixed_last",
     "ssl_objective_version": "ssl_fixed_last_flow_presence_v3",
     "stage_a_checkpoint_override": None,
@@ -155,9 +155,14 @@ USER_SETTINGS: Dict[str, Any] = {
     "enable_sink_edge_drop": True,
     "sink_drop_prob": 0.10,
     "flow_pool_mode": "max",
-    # Sparse Distilled starts from Sparse Full by channel projection.
+    # Sparse Distilled starts from Sparse Full by channel projection and adapts directly in Stage B.
     "phase3_student_init_mode": "full_channel_projection",
     "enable_embedding_distill_phase3": False,
+    "phase3_stage_a_epochs": 0,
+    "phase3_head_gate_warmup_epochs": 0,
+    "phase3_stage_b_lr": None,
+    "phase3_kd_alpha": 0.0,
+    "phase3_kd_temperature": 2.0,
     # Flow-level batching (U1 defaults).
     "enable_flow_centric_batching": True,
     "flow_micro_packets_per_flow": 32,
@@ -414,13 +419,7 @@ def run_sparse_e2e_pipeline(
         directory.mkdir(parents=True, exist_ok=True)
 
     phase0_preview_cfg = e2e.build_ssl_run_cfg(cfg, enable_embedding_distill=False)
-    phase3_preview_cfg = e2e.build_ssl_run_cfg(
-        cfg, enable_embedding_distill=cfg.enable_embedding_distill_phase3
-    )
-    phase3_preview_cfg.student_init_mode = str(cfg.phase3_student_init_mode)
-    phase3_preview_cfg.init_student_metadata_path = str(
-        phase3_dir / "student_init_projection_metadata.json"
-    )
+    phase3_preview_cfg = e2e.build_phase3_ssl_run_cfg(cfg, phase3_dir)
     bundle_for_snapshot = (
         dict(resolved_bundle)
         if resolved_bundle is not None
@@ -508,9 +507,7 @@ def run_sparse_e2e_pipeline(
         distilled_ckpt = validate_artifact(distilled_ckpt, "phase3 sparse distilled checkpoint", cfg.skip_phase3_train_if_ckpt_provided)
         if distilled_ckpt is None or not cfg.skip_phase3_train_if_ckpt_provided:
             set_seed(cfg.seed, deterministic=False)
-            phase3_cfg = e2e.build_ssl_run_cfg(cfg, enable_embedding_distill=cfg.enable_embedding_distill_phase3)
-            phase3_cfg.student_init_mode = str(cfg.phase3_student_init_mode)
-            phase3_cfg.init_student_metadata_path = str(phase3_dir / "student_init_projection_metadata.json")
+            phase3_cfg = e2e.build_phase3_ssl_run_cfg(cfg, phase3_dir)
             phase3_result = ssl.run_single_experiment(
                 cfg.phase3_name,
                 str(ptgd_spec),

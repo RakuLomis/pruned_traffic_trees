@@ -118,7 +118,7 @@ class E2EConfig:
     prefetch_factor: int = 2
     stage_a_epochs: int = 100
     stage_b_epochs: int = 100
-    eval_every_n_epochs: int = 5
+    eval_every_n_epochs: int = 1
     stage_a_selection_policy: str = "fixed_last"
     ssl_objective_version: str = "ssl_fixed_last_flow_presence_v3"
     stage_a_checkpoint_override: Optional[str] = None
@@ -182,6 +182,11 @@ class E2EConfig:
     self_use_layer_loss: bool = False
     phase3_student_init_mode: str = "full_channel_projection"
     enable_embedding_distill_phase3: bool = False
+    phase3_stage_a_epochs: Optional[int] = None
+    phase3_head_gate_warmup_epochs: Optional[int] = None
+    phase3_stage_b_lr: Optional[float] = None
+    phase3_kd_alpha: float = 0.0
+    phase3_kd_temperature: float = 2.0
     lambda_emb_stage_a: float = 0.3
     lambda_emb_stage_a3: float = 0.3
     lambda_emb_stage_b: float = 0.05
@@ -301,7 +306,7 @@ USER_SETTINGS: Dict[str, Any] = {
     "prefetch_factor": 2,
     "stage_a_epochs": 100,
     "stage_b_epochs": 100,
-    "eval_every_n_epochs": 5,
+    "eval_every_n_epochs": 1,
     "stage_a_selection_policy": "fixed_last",
     "ssl_objective_version": "ssl_fixed_last_flow_presence_v3",
     "stage_a_checkpoint_override": None,
@@ -362,6 +367,11 @@ USER_SETTINGS: Dict[str, Any] = {
     "self_use_layer_loss": False,
     "phase3_student_init_mode": "full_channel_projection",
     "enable_embedding_distill_phase3": False,
+    "phase3_stage_a_epochs": 0,
+    "phase3_head_gate_warmup_epochs": 0,
+    "phase3_stage_b_lr": None,
+    "phase3_kd_alpha": 0.0,
+    "phase3_kd_temperature": 2.0,
     "enable_flow_centric_batching": True,
     "flow_micro_packets_per_flow": 32,
     "flow_macro_flows_per_batch": 32,
@@ -798,6 +808,47 @@ def build_ssl_run_cfg(cfg: E2EConfig, enable_embedding_distill: bool) -> RunConf
         require_clean_worktree=cfg.require_clean_worktree,
         seed=cfg.seed,
     )
+
+
+def resolve_phase3_stage_a_epochs(cfg: E2EConfig) -> int:
+    """Resolve Phase-3 Stage-A epochs without washing out projected teacher weights.
+
+    When PTT-Distilled is initialized from PTT-Full's supervised Stage-B checkpoint
+    (`full_channel_projection` or `direct`) without teacher embedding anchoring
+    (`enable_embedding_distill_phase3=False`), running unanchored unsupervised SSL
+    overwrites the projected parameters and contradicts Eq. (26)-(27) of the paper.
+    """
+    if cfg.phase3_stage_a_epochs is not None:
+        epochs = int(cfg.phase3_stage_a_epochs)
+        if epochs < 0:
+            raise ValueError(f"phase3_stage_a_epochs must be >= 0, got {epochs}")
+        return epochs
+    if (
+        str(cfg.phase3_student_init_mode) in {"full_channel_projection", "direct"}
+        and not bool(cfg.enable_embedding_distill_phase3)
+    ):
+        return 0
+    return int(cfg.stage_a_epochs)
+
+
+def build_phase3_ssl_run_cfg(cfg: E2EConfig, phase3_dir: Path) -> RunConfig:
+    """Build Phase-3 (`PTT-Distilled`) RunConfig with dedicated adaptation settings."""
+    run_cfg = build_ssl_run_cfg(
+        cfg,
+        enable_embedding_distill=bool(cfg.enable_embedding_distill_phase3),
+    )
+    run_cfg.student_init_mode = str(cfg.phase3_student_init_mode)
+    run_cfg.init_student_metadata_path = str(
+        phase3_dir / "student_init_projection_metadata.json"
+    )
+    run_cfg.stage_a_epochs = resolve_phase3_stage_a_epochs(cfg)
+    if cfg.phase3_head_gate_warmup_epochs is not None:
+        run_cfg.stage_b_head_gate_warmup_epochs = int(cfg.phase3_head_gate_warmup_epochs)
+    if cfg.phase3_stage_b_lr is not None:
+        run_cfg.stage_b_lr = float(cfg.phase3_stage_b_lr)
+    run_cfg.stage_b_kd_alpha = float(cfg.phase3_kd_alpha)
+    run_cfg.stage_b_kd_temperature = float(cfg.phase3_kd_temperature)
+    return run_cfg
 
 
 def ensure_run_root(cfg: E2EConfig) -> Path:
@@ -2250,9 +2301,7 @@ def main() -> None:
     )
     if distilled_ckpt is None or not cfg.skip_phase3_train_if_ckpt_provided:
         set_seed(cfg.seed, deterministic=True)
-        phase3_run_cfg = build_ssl_run_cfg(cfg, enable_embedding_distill=cfg.enable_embedding_distill_phase3)
-        phase3_run_cfg.student_init_mode = str(cfg.phase3_student_init_mode)
-        phase3_run_cfg.init_student_metadata_path = str(phase3_dir / "student_init_projection_metadata.json")
+        phase3_run_cfg = build_phase3_ssl_run_cfg(cfg, phase3_dir)
         phase3_result = run_single_experiment(
             cfg.phase3_name,
             str(ptgd_spec),
