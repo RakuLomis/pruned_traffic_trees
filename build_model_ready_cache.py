@@ -17,6 +17,8 @@ def main() -> None:
     parser.add_argument("--cache-root", type=Path, required=True)
     parser.add_argument("--packets-per-flow", type=int, nargs="+", required=True)
     parser.add_argument("--selection-policy", default="first_n")
+    parser.add_argument("--counter-mode", choices=["legacy_raw", "flow_relative_v2"], default="legacy_raw")
+    parser.add_argument("--numerical-mode", choices=["legacy_bn", "presence_norm_v2"], default="legacy_bn")
     args = parser.parse_args()
 
     view = json.loads(args.view_manifest.read_text(encoding="utf-8"))
@@ -35,6 +37,7 @@ def main() -> None:
         label_names=view["include_label_names"],
         cache_root=args.cache_root,
         use_port=bool(view.get("fixed_training_contract", {}).get("use_port", True)),
+        counter_mode=args.counter_mode,
     )
     print(f"[canonical] {canonical}")
     for packets_per_flow in args.packets_per_flow:
@@ -42,6 +45,7 @@ def main() -> None:
             canonical,
             packets_per_flow=packets_per_flow,
             selection_policy=args.selection_policy,
+            numerical_mode=args.numerical_mode,
         )
         manifest = json.loads((ready / "manifest.json").read_text(encoding="utf-8"))
         sizes = {

@@ -115,6 +115,11 @@ def build_unified_dataloaders(
     if cache_policy not in {"require", "build_if_missing"}:
         raise ValueError(f"Unsupported model_ready_cache_policy: {cache_policy!r}")
     selection_policy = str(getattr(cfg, "packet_selection_policy", "first_n"))
+    counter_mode = str(getattr(cfg, "counter_mode", "legacy_raw")).strip().lower()
+    numerical_mode = str(getattr(cfg, "numerical_mode", "legacy_bn")).strip().lower()
+    ptg_root_mode = str(getattr(cfg, "ptg_root_mode", "legacy_global_root")).strip().lower()
+    sink_in_readout = bool(getattr(cfg, "sink_in_readout", True))
+    enforce_phys_batch = bool(getattr(cfg, "enforce_physical_only_batch", False))
 
     ready_cache_path = getattr(cfg, "model_ready_cache_path", None)
     ready_cache_root = getattr(cfg, "model_ready_cache_root", None)
@@ -148,6 +153,8 @@ def build_unified_dataloaders(
                         "validation": val_csv_path,
                         "test": test_csv_path,
                     },
+                    counter_mode=counter_mode,
+                    numerical_mode=numerical_mode,
                 )
                 dataset_backend = "npz"
             except FileNotFoundError:
@@ -185,6 +192,11 @@ def build_unified_dataloaders(
         "enable_virtual_sink": enable_virtual_sink,
         "virtual_sink_name": sink_name,
         "distilled_graph_spec_path": distilled_spec_path,
+        "counter_mode": counter_mode,
+        "numerical_mode": numerical_mode,
+        "ptg_root_mode": ptg_root_mode,
+        "sink_in_readout": sink_in_readout,
+        "enforce_physical_only_batch": enforce_phys_batch,
     }
 
     if dataset_backend == "npz":
@@ -296,9 +308,26 @@ def build_unified_dataloaders(
             test_df = ssl.ensure_label_columns(test_df_eff, label_to_id)
             num_classes = int(max(2, len(label_to_id)))
 
-            test_ds = GNNTrafficDataset(test_df, obfuscation_config=None, **common_ds_kwargs)
-            train_ds = test_ds if eval_only else GNNTrafficDataset(train_df, obfuscation_config=None, **common_ds_kwargs)
-            val_ds = GNNTrafficDataset(val_df, obfuscation_config=None, **common_ds_kwargs) if (not eval_only and len(val_df)) else None
+            fit_k = int(cfg.flow_micro_packets_per_flow)
+            if eval_only:
+                if numerical_mode == "presence_norm_v2" and train_csv_path.is_file():
+                    tr_raw = pd.read_csv(train_csv_path, dtype=str)
+                    tr_raw = ssl.apply_experiment_view(tr_raw, include_field_names=include_fields, include_label_names=include_labels)
+                    tr_eff, _ = ssl.drop_configured_fields_from_dataframe(tr_raw, drop_fields)
+                    tr_df_tmp = ssl.ensure_label_columns(tr_eff, label_to_id)
+                    tr_tmp_ds = GNNTrafficDataset(tr_df_tmp, obfuscation_config=None, fit_packets_per_flow=fit_k, **common_ds_kwargs)
+                    fitted_stats = dict(tr_tmp_ds.numerical_stats)
+                    del tr_tmp_ds
+                else:
+                    fitted_stats = None
+                test_ds = GNNTrafficDataset(test_df, obfuscation_config=None, numerical_stats=fitted_stats, fit_packets_per_flow=fit_k, **common_ds_kwargs)
+                train_ds = test_ds
+                val_ds = None
+            else:
+                train_ds = GNNTrafficDataset(train_df, obfuscation_config=None, fit_packets_per_flow=fit_k, **common_ds_kwargs)
+                fitted_stats = dict(train_ds.numerical_stats) if numerical_mode == "presence_norm_v2" else None
+                test_ds = GNNTrafficDataset(test_df, obfuscation_config=None, numerical_stats=fitted_stats, fit_packets_per_flow=fit_k, **common_ds_kwargs)
+                val_ds = GNNTrafficDataset(val_df, obfuscation_config=None, numerical_stats=fitted_stats, fit_packets_per_flow=fit_k, **common_ds_kwargs) if len(val_df) else None
 
     seed = int(getattr(cfg, "seed", 42))
     gen = torch.Generator()

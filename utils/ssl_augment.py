@@ -109,6 +109,9 @@ def apply_node_feature_mask(
     for expert_name, data in aug.items():
         if expert_name in {
             "flow_ids",
+            "packet_positions",
+            "packet_dir",
+            "informative_mask",
             "flow_stats",
             "expert_presence_mask",
             "expert_presence_names",
@@ -131,8 +134,9 @@ def apply_node_feature_mask(
             # fixed seed produces the same masks for later experts/fields.
             original_indices = getattr(data, "original_graph_indices", None)
             original_count = getattr(data, "original_graph_count", None)
+            is_presence_pair = val.ndim == 2 and int(val.size(1)) == 2 and val.dtype.is_floating_point
             if original_indices is not None and original_count is not None:
-                dense_shape = (int(original_count), *tuple(val.shape[1:]))
+                dense_shape = (int(original_count),) if is_presence_pair else (int(original_count), *tuple(val.shape[1:]))
                 dense_keep = torch.rand(
                     dense_shape,
                     device=val.device,
@@ -142,6 +146,8 @@ def apply_node_feature_mask(
                     0,
                     original_indices.to(device=val.device, dtype=torch.long),
                 )
+            elif is_presence_pair:
+                keep = torch.rand((int(val.size(0)),), device=val.device, dtype=torch.float32) > mask_ratio
             else:
                 keep = torch.rand_like(val.float()) > mask_ratio
             masked_positions = ~keep
@@ -149,13 +155,14 @@ def apply_node_feature_mask(
                 packet_mask = masked_positions.reshape(masked_positions.size(0), -1).any(dim=1)
             else:
                 packet_mask = masked_positions
+            keep_for_val = keep.unsqueeze(1) if (is_presence_pair and keep.ndim == 1) else keep
             if mask_semantics == "explicit_token":
                 explicit_names.append(str(attr_name))
                 explicit_masks.append(packet_mask.to(dtype=torch.bool))
             elif val.dtype.is_floating_point:
-                setattr(data, attr_name, val * keep.to(val.dtype))
+                setattr(data, attr_name, val * keep_for_val.to(val.dtype))
             else:
-                setattr(data, attr_name, torch.where(keep, val, torch.zeros_like(val)))
+                setattr(data, attr_name, torch.where(keep_for_val, val, torch.zeros_like(val)))
             expert_masked.append(attr_name)
         if mask_semantics == "explicit_token":
             if explicit_masks:

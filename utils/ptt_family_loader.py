@@ -56,12 +56,32 @@ def infer_checkpoint_metadata(ckpt_path: Path | str) -> Tuple[Dict[str, torch.Te
         inferred_hidden_dim = int(wrapper["hidden_dim"])
     if "aggregator.0.weight" in raw_state and torch.is_tensor(raw_state["aggregator.0.weight"]):
         inferred_hidden_dim = int(raw_state["aggregator.0.weight"].shape[0])
+    elif "flow_readout_head.repr_ln.weight" in raw_state and torch.is_tensor(raw_state["flow_readout_head.repr_ln.weight"]):
+        inferred_hidden_dim = int(raw_state["flow_readout_head.repr_ln.weight"].shape[0])
 
     inferred_num_classes: Optional[int] = None
     if isinstance(wrapper.get("num_classes"), int):
         inferred_num_classes = int(wrapper["num_classes"])
     if "aggregator.4.weight" in raw_state and torch.is_tensor(raw_state["aggregator.4.weight"]):
         inferred_num_classes = int(raw_state["aggregator.4.weight"].shape[0])
+    elif "flow_readout_head.flow_fc2.weight" in raw_state and torch.is_tensor(raw_state["flow_readout_head.flow_fc2.weight"]):
+        inferred_num_classes = int(raw_state["flow_readout_head.flow_fc2.weight"].shape[0])
+
+    inferred_flow_readout_mode = (
+        "direction_5view_v2"
+        if any(k.startswith("flow_readout_head.") for k in raw_state)
+        else "legacy_mean_logits"
+    )
+    inferred_numerical_mode = (
+        "presence_norm_v2"
+        if any(".missing_token" in k for k in raw_state)
+        else "legacy_bn"
+    )
+    inferred_ssl_mask_semantics = (
+        "explicit_token"
+        if any(k.endswith(".ssl_mask_token") for k in raw_state)
+        else "zero_legacy"
+    )
 
     expert_names = sorted(
         {
@@ -76,6 +96,9 @@ def infer_checkpoint_metadata(ckpt_path: Path | str) -> Tuple[Dict[str, torch.Te
         "checkpoint_sha256": sha256_file(path),
         "inferred_hidden_dim": inferred_hidden_dim,
         "inferred_num_classes": inferred_num_classes,
+        "inferred_flow_readout_mode": inferred_flow_readout_mode,
+        "inferred_numerical_mode": inferred_numerical_mode,
+        "inferred_ssl_mask_semantics": inferred_ssl_mask_semantics,
         "expert_names": expert_names,
         "stage": wrapper.get("stage") or wrapper.get("checkpoint_kind"),
         "lite_variant_name": wrapper.get("lite_variant_name"),
@@ -313,6 +336,9 @@ def load_ptt_family_sparse_model(
         )
 
     vocab_path = str(resolve_effective_vocab_path(e2e_cfg))
+    eff_ssl_mask = str(ckpt_meta.get("inferred_ssl_mask_semantics") or e2e_cfg.ssl_mask_semantics)
+    eff_num_mode = str(ckpt_meta.get("inferred_numerical_mode") or getattr(e2e_cfg, "numerical_mode", "legacy_bn"))
+    eff_readout_mode = str(ckpt_meta.get("inferred_flow_readout_mode") or getattr(e2e_cfg, "flow_readout_mode", "legacy_mean_logits"))
     model = SparseHierarchicalMoE(
         config_path=str(e2e_cfg.config_path),
         vocab_path=vocab_path,
@@ -324,7 +350,13 @@ def load_ptt_family_sparse_model(
         num_heads=int(e2e_cfg.num_heads),
         dropout_rate=float(e2e_cfg.dropout_rate),
         expert_gate_noise_std=0.0,
-        ssl_mask_semantics=str(e2e_cfg.ssl_mask_semantics),
+        ssl_mask_semantics=eff_ssl_mask,
+        numerical_mode=eff_num_mode,
+        ngi_salience_mode=str(getattr(e2e_cfg, "ngi_salience_mode", "legacy_all_sigmoid")),
+        ngi_temperature=float(getattr(e2e_cfg, "ngi_temperature", 0.2)),
+        flow_readout_mode=eff_readout_mode,
+        max_packets_per_flow=int(getattr(e2e_cfg, "flow_micro_packets_per_flow", 32)),
+        prune_unused_field_embedders=bool(getattr(e2e_cfg, "prune_unused_field_embedders", False)),
         sparse_mask_mode=str(sparse_mask_mode),
         sparse_dispatch_mode=str(sparse_dispatch_mode),
         renormalize_sparse_weights=bool(renormalize_sparse_weights),
@@ -334,7 +366,9 @@ def load_ptt_family_sparse_model(
 
     adapted_state = adapt_gat_state_keys(raw_state, model.state_dict())
     missing, unexpected = model.load_state_dict(adapted_state, strict=False)
-    critical_missing = [k for k in missing if not k.startswith("flow_")]
+    critical_missing = [
+        k for k in missing if not (k.startswith("flow_") and not k.startswith("flow_readout_head."))
+    ]
     if critical_missing:
         raise RuntimeError(
             f"Missing model parameters when loading {ckpt_path} (hidden_dim={hidden_dim}): "

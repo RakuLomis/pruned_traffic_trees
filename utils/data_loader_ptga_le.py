@@ -9,8 +9,10 @@ from torch_geometric.data import Data
 from models.FieldEmbedding import FieldEmbedding
 from utils.dataframe_tools import protocol_tree, add_root_layer
 from collections import OrderedDict, defaultdict
+import hashlib
+import json
 import torch.nn as nn
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Mapping
 from typing import Optional
 import gc
 
@@ -18,6 +20,94 @@ from utils.field_matrix_encoder import (
     canonicalize_categorical_series,
     encode_field_series,
 )
+from utils.flow_counter_normalizer import (
+    RELATIVE_COUNTER_FIELDS,
+    VALID_COUNTER_MODES,
+    VALID_NUMERICAL_MODES,
+    compute_packet_relative_numerical_columns,
+    fit_observed_log1p_stats,
+    is_present_series,
+    standardize_observed_log1p,
+)
+
+
+VALID_PTG_ROOT_MODES = ("legacy_global_root", "expert_subtree_root_v2")
+
+
+def compile_expert_ptg_hierarchy(
+    real_nodes: List[str],
+    *,
+    backbone_mode: str = "expert_local",
+    ptg_root_mode: str = "legacy_global_root",
+) -> Dict[str, List[str]]:
+    """Build expert PTG hierarchy and optionally contract unary above-expert root chains."""
+    ptg_root_mode = str(ptg_root_mode).strip().lower()
+    if ptg_root_mode not in VALID_PTG_ROOT_MODES:
+        raise ValueError(f"Unsupported ptg_root_mode: {ptg_root_mode!r}")
+
+    if backbone_mode == "expert_local":
+        ptree = protocol_tree(real_nodes, list_layers=None, logical_tree=True)
+    else:
+        ptree = protocol_tree(real_nodes, list_layers=["eth", "ip", "tcp", "tls"], logical_tree=True)
+    ptree.pop("statistics", None)
+
+    if ptg_root_mode == "legacy_global_root":
+        add_root_layer(ptree, mode="protocol_only")
+        ptree.pop("statistics", None)
+        return ptree
+
+    physical_set = set(real_nodes)
+    cleaned: Dict[str, List[str]] = {
+        str(parent): [str(c) for c in children if str(c) != "statistics"]
+        for parent, children in ptree.items()
+        if str(parent) not in {"statistics", "root"}
+    }
+    while True:
+        parents = set(cleaned.keys())
+        all_children = {c for ch in cleaned.values() for c in ch}
+        roots = sorted(parents - all_children)
+        if len(roots) != 1:
+            break
+        top = roots[0]
+        top_children = cleaned.get(top, [])
+        if top in physical_set or len(top_children) != 1:
+            break
+        only_child = top_children[0]
+        cleaned.pop(top, None)
+        if only_child not in cleaned and only_child not in physical_set:
+            cleaned[only_child] = []
+    return cleaned
+
+
+def build_node_roles_and_readout(
+    all_nodes: List[str],
+    real_nodes: List[str],
+    *,
+    virtual_sink_name: str = "__VIRTUAL_SINK__",
+    sink_in_readout: bool = True,
+) -> tuple[Dict[str, str], List[int]]:
+    physical_set = set(real_nodes)
+    node_roles = {
+        str(n): (
+            "sink"
+            if str(n) == str(virtual_sink_name)
+            else "root"
+            if str(n) == "root"
+            else "physical"
+            if str(n) in physical_set
+            else "abstract"
+        )
+        for n in all_nodes
+    }
+    if sink_in_readout:
+        readout_indices = list(range(len(all_nodes)))
+    else:
+        readout_indices = [
+            idx for idx, n in enumerate(all_nodes) if str(n) != str(virtual_sink_name)
+        ]
+        if not readout_indices:
+            readout_indices = list(range(len(all_nodes)))
+    return node_roles, readout_indices
 
 
 class GNNTrafficDataset(Dataset):
@@ -36,7 +126,14 @@ class GNNTrafficDataset(Dataset):
                  virtual_sink_name: str = "__VIRTUAL_SINK__",
                  obfuscation_config: Optional[Dict[str, Any]] = None,
                  distilled_graph_spec_path: Optional[str] = None,
-                 static_batch_cache_size: int = 0):
+                 static_batch_cache_size: int = 0,
+                 counter_mode: str = "legacy_raw",
+                 numerical_mode: str = "legacy_bn",
+                 numerical_stats: Optional[Mapping[str, Mapping[str, float]]] = None,
+                 fit_packets_per_flow: int = 32,
+                 ptg_root_mode: str = "legacy_global_root",
+                 sink_in_readout: bool = True,
+                 enforce_physical_only_batch: bool = False):
         super().__init__()
         print(f"\nInitializing Hierarchical GNNTrafficDataset (Flow Features: {use_flow_features})...")
         self.use_flow_features = use_flow_features
@@ -50,6 +147,27 @@ class GNNTrafficDataset(Dataset):
         self.distilled_graph_spec_path = distilled_graph_spec_path
         self.static_batch_cache_size = max(0, int(static_batch_cache_size))
         self._batch_structure_cache: OrderedDict = OrderedDict()
+        self.counter_mode = str(counter_mode).strip().lower()
+        if self.counter_mode not in VALID_COUNTER_MODES:
+            raise ValueError(f"Unsupported counter_mode: {self.counter_mode!r}")
+        self.numerical_mode = str(numerical_mode).strip().lower()
+        if self.numerical_mode not in VALID_NUMERICAL_MODES:
+            raise ValueError(f"Unsupported numerical_mode: {self.numerical_mode!r}")
+        self.numerical_stats: Dict[str, Dict[str, float]] = (
+            {} if numerical_stats is None else {str(k): dict(v) for k, v in numerical_stats.items()}
+        )
+        self._fit_numerical_stats = (
+            self.numerical_mode == "presence_norm_v2" and numerical_stats is None
+        )
+        self.fit_packets_per_flow = max(1, int(fit_packets_per_flow))
+        self.ptg_root_mode = str(ptg_root_mode).strip().lower()
+        if self.ptg_root_mode not in VALID_PTG_ROOT_MODES:
+            raise ValueError(f"Unsupported ptg_root_mode: {self.ptg_root_mode!r}")
+        self.sink_in_readout = bool(sink_in_readout)
+        self.enforce_physical_only_batch = bool(enforce_physical_only_batch)
+        self._presence_tensors: Dict[str, torch.Tensor] = {}
+        self.packet_direction: torch.Tensor = torch.ones(len(dataframe), dtype=torch.int8)
+        self.informative_packet_mask: torch.Tensor = torch.ones(len(dataframe), dtype=torch.bool)
 
 
         with open(config_path, 'r') as f:
@@ -218,20 +336,16 @@ class GNNTrafficDataset(Dataset):
                     print(f" -> Warning: expert '{name}' has no matched fields in dataframe. Skipping.")
                     continue
 
-                # ?
-                if self.backbone_mode == 'expert_local':
-                    # Expert-local backbone: root -> protocol_of_this_expert -> its fields.
-                    ptree = protocol_tree(real_nodes_for_expert, list_layers=None, logical_tree=True)
-                else:
-                    # Compatibility mode with legacy global protocol layers.
-                    ptree = protocol_tree(real_nodes_for_expert, list_layers=['eth', 'ip', 'tcp', 'tls'], logical_tree=True)
-                add_root_layer(ptree, mode='protocol_only')
+                ptree = compile_expert_ptg_hierarchy(
+                    real_nodes_for_expert,
+                    backbone_mode=self.backbone_mode,
+                    ptg_root_mode=self.ptg_root_mode,
+                )
                 
-                # ?
                 ptree_nodes = set(ptree.keys())
                 for children in ptree.values(): 
                     ptree_nodes.update(children)
-                # 'statistics' is an auxiliary bucket in protocol_tree, not a PTG node.
+                ptree_nodes.update(real_nodes_for_expert)
                 ptree_nodes.discard('statistics')
                 if self.enable_virtual_sink:
                     ptree_nodes.add(self.virtual_sink_name)
@@ -239,19 +353,40 @@ class GNNTrafficDataset(Dataset):
                 all_nodes_for_expert = sorted(list(ptree_nodes))
                 field_to_node_idx = {n: i for i, n in enumerate(all_nodes_for_expert)}
                 edge_index = self._create_edge_index_from_tree(ptree, field_to_node_idx)
+                h_edge_count = int(edge_index.shape[1])
                 if self.enable_virtual_sink:
                     edge_index = self._augment_edge_index_with_virtual_sink(
                         edge_index=edge_index,
                         field_to_node_idx=field_to_node_idx,
                         all_nodes=all_nodes_for_expert,
                     )
+                node_roles, readout_indices = build_node_roles_and_readout(
+                    all_nodes_for_expert,
+                    real_nodes_for_expert,
+                    virtual_sink_name=self.virtual_sink_name,
+                    sink_in_readout=self.sink_in_readout,
+                )
+                named_edges = sorted(
+                    (all_nodes_for_expert[int(a)], all_nodes_for_expert[int(b)])
+                    for a, b in edge_index.t().tolist()
+                )
+                topology_hash = hashlib.sha256(
+                    json.dumps(
+                        {"nodes": all_nodes_for_expert, "edges": named_edges, "readout": readout_indices},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()
                 
-                # ?
                 self.expert_graphs[name] = {
-                    'real_nodes': real_nodes_for_expert, # ?
-                    'all_nodes': all_nodes_for_expert,  # ??
+                    'real_nodes': real_nodes_for_expert,
+                    'all_nodes': all_nodes_for_expert,
                     'field_to_node_idx': field_to_node_idx,
-                    'edge_index': edge_index
+                    'edge_index': edge_index,
+                    'node_roles': node_roles,
+                    'readout_node_indices': readout_indices,
+                    'enforce_node_roles': self.enforce_physical_only_batch,
+                    'hierarchy_directed_edges': h_edge_count,
+                    'topology_hash': topology_hash,
                 }
                 # ?
                 self.all_feature_cols_to_process.update(real_nodes_for_expert)
@@ -326,11 +461,40 @@ class GNNTrafficDataset(Dataset):
                 print(f" -> Warning: distilled expert '{name}' has no matched physical nodes. Skipping.")
                 continue
 
+            node_roles, readout_indices = build_node_roles_and_readout(
+                all_nodes,
+                real_nodes_filtered,
+                virtual_sink_name=self.virtual_sink_name,
+                sink_in_readout=self.sink_in_readout,
+            )
+            if isinstance(g.get("node_roles"), dict):
+                for k, v in g["node_roles"].items():
+                    if str(k) in node_roles:
+                        node_roles[str(k)] = str(v)
+            if isinstance(g.get("readout_node_indices"), list) and self.sink_in_readout:
+                cand = [int(i) for i in g["readout_node_indices"] if 0 <= int(i) < len(all_nodes)]
+                if cand:
+                    readout_indices = cand
+            named_edges = sorted(
+                (all_nodes[int(a)], all_nodes[int(b)])
+                for a, b in edge_index.t().tolist()
+            )
+            topology_hash = hashlib.sha256(
+                json.dumps(
+                    {"nodes": all_nodes, "edges": named_edges, "readout": readout_indices},
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+
             self.expert_graphs[name] = {
                 "real_nodes": real_nodes_filtered,
                 "all_nodes": all_nodes,
                 "field_to_node_idx": field_to_node_idx,
                 "edge_index": edge_index.contiguous(),
+                "node_roles": node_roles,
+                "readout_node_indices": readout_indices,
+                "enforce_node_roles": self.enforce_physical_only_batch,
+                "topology_hash": topology_hash,
             }
             self.all_feature_cols_to_process.update(real_nodes_filtered)
 
@@ -409,25 +573,80 @@ class GNNTrafficDataset(Dataset):
         return torch.stack(masks, dim=1).contiguous()
     
     def _preprocess_all(self, df: pd.DataFrame) -> pd.DataFrame:
-        processed_data_dict = {}
-        
-        # ?
+        processed_data_dict: Dict[str, Any] = {}
+        n_rows = len(df)
+        counter_overrides: Dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        if n_rows > 0:
+            c_ov, info_mask, dir_sign = compute_packet_relative_numerical_columns(df, flow_col="stream_id")
+            self.packet_direction = torch.from_numpy(dir_sign.astype(np.int8, copy=False))
+            self.informative_packet_mask = torch.from_numpy(info_mask.astype(bool, copy=False))
+            if self.counter_mode == "flow_relative_v2":
+                counter_overrides = c_ov
+        else:
+            self.packet_direction = torch.zeros(0, dtype=torch.int8)
+            self.informative_packet_mask = torch.zeros(0, dtype=torch.bool)
+
+        fit_prefix_mask = (
+            (self.packet_positions.numpy() < self.fit_packets_per_flow)
+            if n_rows > 0
+            else np.zeros(0, dtype=bool)
+        )
         cols_to_process = sorted(list(self.all_feature_cols_to_process.intersection(df.columns)))
-        
+
         for field_name in tqdm(cols_to_process, desc="Pre-processing columns"):
-            # 1. ?(Flow Stats)
             if field_name in self.flow_feature_names:
                 processed_data_dict[field_name] = pd.to_numeric(df[field_name], errors='coerce').fillna(0.0).astype(np.float32)
                 continue
-                
-            # 2.  (GNN Node Features)
+
             if field_name not in self.config:
-                continue # ?
+                continue
+
+            fcfg = self.config[field_name]
+            ftype = str(fcfg.get("type", ""))
+            if ftype == "numerical" and (self.counter_mode == "flow_relative_v2" or self.numerical_mode == "presence_norm_v2"):
+                if field_name in counter_overrides:
+                    raw_rel, pres_mask = counter_overrides[field_name]
+                    log_vals = np.log1p(np.clip(raw_rel, a_min=0.0, a_max=None)).astype(np.float32)
+                else:
+                    pres_mask = is_present_series(df[field_name]) if n_rows > 0 else np.zeros(0, dtype=bool)
+                    encoded_series = encode_field_series(
+                        field_name=field_name,
+                        values=df[field_name],
+                        field_config=fcfg,
+                        vocab_maps=self.vocab_maps,
+                        port_fields=self.port_fields,
+                        decimal_fields=self.decimal_fields,
+                        use_port=self.use_port,
+                        torch_long_max=self.TORCH_LONG_MAX,
+                        obfuscation_config=self.obfuscation_config,
+                    )
+                    log_vals = (
+                        encoded_series.to_numpy(dtype=np.float32)
+                        if encoded_series is not None
+                        else np.zeros(n_rows, dtype=np.float32)
+                    )
+                if self.numerical_mode == "presence_norm_v2":
+                    if n_rows > 0 and (self._fit_numerical_stats or field_name not in self.numerical_stats):
+                        fit_mask = pres_mask & fit_prefix_mask
+                        if not fit_mask.any():
+                            fit_mask = pres_mask
+                        self.numerical_stats[field_name] = fit_observed_log1p_stats(log_vals, fit_mask)
+                    st = self.numerical_stats.get(field_name, {"mean": 0.0, "std": 1.0})
+                    z_vals = standardize_observed_log1p(log_vals, pres_mask, st) if n_rows > 0 else np.zeros(0, dtype=np.float32)
+                    self._presence_tensors[field_name] = torch.from_numpy(
+                        np.stack([z_vals, pres_mask.astype(np.float32)], axis=1)
+                        if n_rows > 0
+                        else np.zeros((0, 2), dtype=np.float32)
+                    )
+                    processed_data_dict[field_name] = pd.Series(z_vals, index=df.index, dtype=np.float32)
+                else:
+                    processed_data_dict[field_name] = pd.Series(log_vals, index=df.index, dtype=np.float32)
+                continue
 
             encoded = encode_field_series(
                 field_name=field_name,
                 values=df[field_name],
-                field_config=self.config[field_name],
+                field_config=fcfg,
                 vocab_maps=self.vocab_maps,
                 port_fields=self.port_fields,
                 decimal_fields=self.decimal_fields,
@@ -438,9 +657,8 @@ class GNNTrafficDataset(Dataset):
             if encoded is not None:
                 processed_data_dict[field_name] = encoded
             else:
-                print(f"{field_name}: {self.config[field_name]['type']}")
-            
-            
+                print(f"{field_name}: {fcfg['type']}")
+
         return pd.DataFrame(processed_data_dict)
 
     # def _preprocess_all(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -560,9 +778,14 @@ class GNNTrafficDataset(Dataset):
         for expert_name, graph_info in self.expert_graphs.items():
             expert_tensors = self.tensor_cache[expert_name]
             feature_dict: Dict[str, torch.Tensor] = {}
-
-            for field_name in graph_info['all_nodes']:
-                feature_dict[field_name] = expert_tensors[field_name].index_select(0, idx)
+            iter_nodes = (
+                graph_info['real_nodes']
+                if self.enforce_physical_only_batch
+                else graph_info['all_nodes']
+            )
+            for field_name in iter_nodes:
+                if field_name in expert_tensors:
+                    feature_dict[field_name] = expert_tensors[field_name].index_select(0, idx)
 
             num_nodes_per_graph = len(graph_info['all_nodes'])
             batched_edge_index, batch_vec = self._get_batch_structure(
@@ -587,6 +810,8 @@ class GNNTrafficDataset(Dataset):
             batched['flow_stats'] = torch.stack(flow_cols, dim=1).contiguous()
         batched['flow_ids'] = flow_ids
         batched['packet_positions'] = packet_positions
+        batched['packet_dir'] = self.packet_direction.index_select(0, idx)
+        batched['informative_mask'] = self.informative_packet_mask.index_select(0, idx)
         batched['expert_presence_mask'] = self.expert_presence_cache.index_select(0, idx)
         batched['expert_presence_names'] = list(self.expert_names)
 
@@ -606,50 +831,50 @@ class GNNTrafficDataset(Dataset):
             self.tensor_cache[expert_name] = {}
             all_nodes_list = graph_info['all_nodes']
             real_nodes_set = set(graph_info['real_nodes'])
+            nodes_to_store = (
+                graph_info['real_nodes']
+                if self.enforce_physical_only_batch
+                else all_nodes_list
+            )
             
-            for field_name in all_nodes_list:
-                # 1.  dtype ?shape
+            for field_name in nodes_to_store:
                 config = self.config.get(field_name, {})
                 config_type = config.get('type', 'categorical')
                 
-                # --- ?A: ?---
                 if field_name in real_nodes_set and field_name in self.processed_df.columns:
                     col_data = self.processed_df[field_name]
                     
                     if config_type in ['address_ipv4', 'address_mac']:
-                        # ?list?
-                        # ?Series of Lists ?Tensor [N, 4] or [N, 6]
-                        # ?
                         try:
-                            # ?col_data ?list ?
                             data_tensor = torch.tensor(col_data.tolist(), dtype=torch.long)
-                        except:
-                            # ?
+                        except Exception:
                             dim = 4 if config_type == 'address_ipv4' else 6
                             data_tensor = torch.zeros((num_samples, dim), dtype=torch.long)
 
                     elif config_type == 'numerical':
-                        # ?-> float32 [N]
-                        values = col_data.fillna(0).values.astype(np.float32)
-                        data_tensor = torch.from_numpy(values)
+                        if self.numerical_mode == "presence_norm_v2" and field_name in self._presence_tensors:
+                            data_tensor = self._presence_tensors[field_name]
+                        else:
+                            values = col_data.fillna(0).values.astype(np.float32)
+                            data_tensor = torch.from_numpy(values)
                         
                     else:
-                        # ?-> long [N]
                         values = col_data.fillna(0).values.astype(np.int64)
                         data_tensor = torch.from_numpy(values)
                 
-                # --- ?B: ?(? Tensor) ---
                 else:
                     if config_type == 'address_ipv4':
                         data_tensor = torch.zeros((num_samples, 4), dtype=torch.long)
                     elif config_type == 'address_mac':
                         data_tensor = torch.zeros((num_samples, 6), dtype=torch.long)
                     elif config_type == 'numerical':
-                        data_tensor = torch.zeros((num_samples,), dtype=torch.float32)
+                        if self.numerical_mode == "presence_norm_v2":
+                            data_tensor = torch.zeros((num_samples, 2), dtype=torch.float32)
+                        else:
+                            data_tensor = torch.zeros((num_samples,), dtype=torch.float32)
                     else:
                         data_tensor = torch.zeros((num_samples,), dtype=torch.long)
 
-                # 
                 self.tensor_cache[expert_name][field_name] = data_tensor
         
         # ?Flow Features (?

@@ -73,6 +73,15 @@ class SparseV0Config:
     data_quality_audit_path: Optional[str] = None
     require_data_quality_audit: bool = True
     ssl_mask_semantics: str = "zero_legacy"
+    counter_mode: str = "legacy_raw"
+    numerical_mode: str = "legacy_bn"
+    ptg_root_mode: str = "legacy_root"
+    sink_in_readout: bool = True
+    enforce_physical_only_batch: bool = False
+    ngi_salience_mode: str = "legacy_all_sigmoid"
+    ngi_temperature: float = 0.2
+    flow_readout_mode: str = "legacy_mean_logits"
+    prune_unused_field_embedders: bool = False
 
     run_dir: str = GLOBAL_RUN_DIR
     full_ckpt_path: Optional[str] = GLOBAL_FULL_CKPT_PATH
@@ -173,6 +182,15 @@ def make_e2e_cfg(cfg: SparseV0Config) -> E2EConfig:
         data_quality_audit_path=cfg.data_quality_audit_path,
         require_data_quality_audit=cfg.require_data_quality_audit,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        counter_mode=cfg.counter_mode,
+        numerical_mode=cfg.numerical_mode,
+        ptg_root_mode=cfg.ptg_root_mode,
+        sink_in_readout=cfg.sink_in_readout,
+        enforce_physical_only_batch=cfg.enforce_physical_only_batch,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        flow_readout_mode=cfg.flow_readout_mode,
+        prune_unused_field_embedders=cfg.prune_unused_field_embedders,
         enabled_layers=cfg.enabled_layers,
         use_ip_address=cfg.use_ip_address,
         use_mac_address=cfg.use_mac_address,

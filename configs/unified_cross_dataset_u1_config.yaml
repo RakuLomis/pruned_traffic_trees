@@ -38,6 +38,10 @@ model:
   excluded_protocol_groups:
     - tls_x509
   flow_pool_mode: max
+  ptg_root_mode: legacy_global_root
+  sink_in_readout: true
+  enforce_physical_only_batch: false
+  flow_readout_mode: legacy_mean_logits
 
 fields:
   common_drop_fields:
@@ -100,6 +104,15 @@ stage_b:
   optimizer_impl: adamw
   learning_rate: 0.0005
   weight_decay: 0.0001
+  optimizer_no_decay_gates: false
+  gate_lr_multiplier: 1.0
+  field_gate_entropy_weight: 0.0
+  router_z_weight: 0.0
+  router_floor_weight: 0.0
+  router_floor_tau: 0.25
+  flow_loss_mode: ce
+  focal_gamma: 1.5
+  informative_packet_aux_weight: 0.0
   effective_flow_logit_aggregation: mean_logits
 
 compression:
@@ -107,6 +120,8 @@ compression:
   plusk_backbone_ancestors: true
   remove_root: true
   keep_sink: true
+  ngi_salience_mode: legacy_all_sigmoid
+  ngi_temperature: 0.2
   teacher_hidden_dim: 128
   student_hidden_dim: 32
   num_heads: 4
@@ -156,6 +171,8 @@ data:
   backend: npz
   cache_policy: require
   packet_selection_policy: first_n
+  counter_mode: legacy_raw
+  numerical_mode: legacy_bn
   require_data_quality_audit: true
   flow_centric_batching: true
   packets_per_flow: 32

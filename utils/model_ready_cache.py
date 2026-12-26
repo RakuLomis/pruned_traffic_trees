@@ -16,6 +16,14 @@ import yaml
 from utils.dataset_quality import sha256_file
 from utils.field_matrix_encoder import ENCODER_VERSION, encode_field_series
 from utils.field_value_codec import CODEC_VERSION
+from utils.flow_counter_normalizer import (
+    RELATIVE_COUNTER_FIELDS,
+    VALID_COUNTER_MODES,
+    VALID_NUMERICAL_MODES,
+    compute_packet_relative_numerical_columns,
+    fit_observed_log1p_stats,
+    standardize_observed_log1p,
+)
 from utils.flow_working_set import (
     SELECTION_POLICY_FIRST_N,
     estimate_ready_working_set_bytes,
@@ -109,8 +117,17 @@ def field_encoding_fingerprints(
     vocab_path: Path,
     field_names: Sequence[str],
     use_port: bool,
+    counter_mode: str = "legacy_raw",
+    numerical_mode: str = "legacy_bn",
 ) -> dict[str, str]:
     """Return field-scoped encoder fingerprints safe for superset cache reuse."""
+
+    counter_mode = str(counter_mode).strip().lower()
+    numerical_mode = str(numerical_mode).strip().lower()
+    if counter_mode not in VALID_COUNTER_MODES:
+        raise ValueError(f"unsupported counter_mode: {counter_mode!r}")
+    if numerical_mode not in VALID_NUMERICAL_MODES:
+        raise ValueError(f"unsupported numerical_mode: {numerical_mode!r}")
 
     config = _load_config(Path(config_path))
     vocab = _load_vocab(Path(vocab_path))
@@ -128,16 +145,20 @@ def field_encoding_fingerprints(
                 key=lambda item: (type(item[0]).__name__, str(item[0])),
             )
         ]
-        fingerprints[field] = _stable_hash(
-            {
-                "field": field,
-                "config": config.get(field),
-                "vocabulary": vocabulary,
-                "use_port": bool(use_port) if field in {"tcp.srcport", "tcp.dstport"} else None,
-                "encoder_version": ENCODER_VERSION,
-                "codec_version": CODEC_VERSION,
-            }
-        )
+        payload: dict[str, Any] = {
+            "field": field,
+            "config": config.get(field),
+            "vocabulary": vocabulary,
+            "use_port": bool(use_port) if field in {"tcp.srcport", "tcp.dstport"} else None,
+            "encoder_version": ENCODER_VERSION,
+            "codec_version": CODEC_VERSION,
+        }
+        f_type = (config.get(field) or {}).get("type")
+        if counter_mode != "legacy_raw" and f_type == "numerical" and field in RELATIVE_COUNTER_FIELDS:
+            payload["counter_mode"] = counter_mode
+        if numerical_mode != "legacy_bn" and f_type == "numerical":
+            payload["numerical_mode"] = numerical_mode
+        fingerprints[field] = _stable_hash(payload)
     return fingerprints
 
 
@@ -181,14 +202,20 @@ def canonical_cache_identity(
     field_names: Sequence[str],
     label_names: Sequence[str],
     use_port: bool = True,
+    counter_mode: str = "legacy_raw",
 ) -> tuple[str, dict[str, Any]]:
+    counter_mode = str(counter_mode).strip().lower()
+    if counter_mode not in VALID_COUNTER_MODES:
+        raise ValueError(f"unsupported counter_mode: {counter_mode!r}")
     encoding_fingerprints = field_encoding_fingerprints(
         config_path=config_path,
         vocab_path=vocab_path,
         field_names=field_names,
         use_port=use_port,
+        counter_mode=counter_mode,
+        numerical_mode="legacy_bn",
     )
-    identity = {
+    identity: dict[str, Any] = {
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "dataset_name": str(dataset_name),
         "source_splits": {
@@ -204,6 +231,8 @@ def canonical_cache_identity(
         "codec_version": CODEC_VERSION,
         "missing_tokens": sorted(MISSING_TOKENS),
     }
+    if counter_mode != "legacy_raw":
+        identity["counter_mode"] = counter_mode
     return _stable_hash(identity), identity
 
 
@@ -217,9 +246,13 @@ def build_canonical_store(
     label_names: Sequence[str],
     cache_root: Path,
     use_port: bool = True,
+    counter_mode: str = "legacy_raw",
 ) -> Path:
     """Build the K-independent encoded NPY store and return its directory."""
 
+    counter_mode = str(counter_mode).strip().lower()
+    if counter_mode not in VALID_COUNTER_MODES:
+        raise ValueError(f"unsupported counter_mode: {counter_mode!r}")
     split_paths = {str(name): Path(path) for name, path in split_paths.items()}
     config_path = Path(config_path)
     vocab_path = Path(vocab_path)
@@ -239,6 +272,7 @@ def build_canonical_store(
         field_names=ordered_fields,
         label_names=sorted(allowed_labels),
         use_port=use_port,
+        counter_mode=counter_mode,
     )
     target = cache_root / dataset_name / "canonical" / fingerprint
     if (target / "manifest.json").is_file():
@@ -279,7 +313,12 @@ def build_canonical_store(
             missing_columns = [field for field in usecols if field not in header]
             if missing_columns:
                 raise ValueError(f"{split_name} missing columns: {missing_columns}")
-            frame = pd.read_csv(csv_path, dtype=str, usecols=usecols, low_memory=False)
+            aux_cols = [
+                col
+                for col in ("tcp.seq_raw", "tcp.seq", "tcp.ack_raw", "tcp.ack", "tcp.flags.ack", "tcp.flags", "tcp.len")
+                if col in header and col not in usecols
+            ]
+            frame = pd.read_csv(csv_path, dtype=str, usecols=[*usecols, *aux_cols], low_memory=False)
             frame.insert(0, "__source_row_index__", np.arange(len(frame), dtype=np.int64))
             frame = frame[frame["label"].astype(str).isin(allowed_labels)].reset_index(drop=True)
             labels = frame["label"].astype(str).map(label_to_id).to_numpy(dtype=np.int32)
@@ -288,10 +327,21 @@ def build_canonical_store(
                 sort=False,
             )
 
+            counter_overrides, informative_mask, packet_dir = compute_packet_relative_numerical_columns(
+                frame, flow_col="stream_id"
+            )
+            use_rel_counters = counter_mode == "flow_relative_v2"
+
             categorical_columns: list[np.ndarray] = []
             numerical_columns: list[np.ndarray] = []
             presence_columns: list[np.ndarray] = []
             for field in ordered_fields:
+                if use_rel_counters and field in numerical_fields and field in counter_overrides:
+                    raw_rel, pres_bool = counter_overrides[field]
+                    presence_columns.append(pres_bool.astype(np.uint8, copy=False))
+                    values = np.log1p(np.clip(raw_rel, a_min=0.0, a_max=None)).astype(np.float32)
+                    numerical_columns.append(values)
+                    continue
                 presence_columns.append(_field_present(frame[field]))
                 encoded = encode_field_series(
                     field_name=field,
@@ -342,6 +392,14 @@ def build_canonical_store(
                     split_dir / "source_row_indices.npy",
                     frame["__source_row_index__"].to_numpy(dtype=np.int64),
                 ),
+                "packet_dir": _save_array(
+                    split_dir / "packet_dir.npy",
+                    packet_dir.astype(np.int8, copy=False),
+                ),
+                "informative_mask": _save_array(
+                    split_dir / "informative_mask.npy",
+                    informative_mask.astype(np.uint8, copy=False),
+                ),
             }
             split_manifests[split_name] = {
                 "rows": int(rows),
@@ -364,6 +422,9 @@ def build_canonical_store(
             },
             "label_to_id": label_to_id,
             "use_port": bool(use_port),
+            "counter_mode": counter_mode,
+            "config_path": str(config_path.resolve()),
+            "vocab_path": str(vocab_path.resolve()),
             "field_encoding_fingerprints": identity["field_encoding_fingerprints"],
             "splits": split_manifests,
         }
@@ -379,14 +440,20 @@ def ready_cache_identity(
     canonical_fingerprint: str,
     packets_per_flow: int,
     selection_policy: str,
+    numerical_mode: str = "legacy_bn",
 ) -> tuple[str, dict[str, Any]]:
-    identity = {
+    numerical_mode = str(numerical_mode).strip().lower()
+    if numerical_mode not in VALID_NUMERICAL_MODES:
+        raise ValueError(f"unsupported numerical_mode: {numerical_mode!r}")
+    identity: dict[str, Any] = {
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "canonical_fingerprint": str(canonical_fingerprint),
         "packets_per_flow": int(packets_per_flow),
         "packet_selection_policy": str(selection_policy),
         "compact_dtype_policy": "cat-int32_num-float32_v1",
     }
+    if numerical_mode != "legacy_bn":
+        identity["numerical_mode"] = numerical_mode
     return _stable_hash(identity), identity
 
 
@@ -395,19 +462,25 @@ def build_ready_store(
     *,
     packets_per_flow: int,
     selection_policy: str = SELECTION_POLICY_FIRST_N,
+    numerical_mode: str = "legacy_bn",
 ) -> Path:
     """Derive a K-specific compact NPZ store without reopening source CSV files."""
 
+    numerical_mode = str(numerical_mode).strip().lower()
+    if numerical_mode not in VALID_NUMERICAL_MODES:
+        raise ValueError(f"unsupported numerical_mode: {numerical_mode!r}")
     canonical_dir = Path(canonical_dir)
     canonical_manifest = json.loads(
         (canonical_dir / "manifest.json").read_text(encoding="utf-8")
     )
     if canonical_manifest.get("cache_kind") != "canonical":
         raise ValueError("canonical_dir does not contain a canonical cache")
+    counter_mode = str(canonical_manifest.get("counter_mode", "legacy_raw"))
     fingerprint, identity = ready_cache_identity(
         canonical_fingerprint=str(canonical_manifest["fingerprint"]),
         packets_per_flow=packets_per_flow,
         selection_policy=selection_policy,
+        numerical_mode=numerical_mode,
     )
     dataset_name = str(canonical_manifest["dataset_name"])
     cache_root = canonical_dir.parents[2]
@@ -431,9 +504,16 @@ def build_ready_store(
         for expert in expert_names
     }
 
+    field_index_map = {field: idx for idx, field in enumerate(field_names)}
+    ordered_splits = sorted(
+        canonical_manifest["splits"].keys(),
+        key=lambda s: (0 if s == "train" else 1, s),
+    )
+    numerical_stats: dict[str, dict[str, float]] = {}
+
     with _atomic_directory(target.parent, target) as temporary:
         split_manifests: dict[str, Any] = {}
-        for split_name in canonical_manifest["splits"]:
+        for split_name in ordered_splits:
             split_dir = canonical_dir / split_name
             arrays = {
                 name: np.load(split_dir / filename, mmap_mode="r", allow_pickle=False)
@@ -446,6 +526,18 @@ def build_ready_store(
                     "source_row_indices": "source_row_indices.npy",
                 }.items()
             }
+            has_packet_dir = (split_dir / "packet_dir.npy").is_file()
+            has_info_mask = (split_dir / "informative_mask.npy").is_file()
+            raw_packet_dir = (
+                np.load(split_dir / "packet_dir.npy", mmap_mode="r", allow_pickle=False)
+                if has_packet_dir
+                else None
+            )
+            raw_info_mask = (
+                np.load(split_dir / "informative_mask.npy", mmap_mode="r", allow_pickle=False)
+                if has_info_mask
+                else None
+            )
             plan = plan_flow_working_set(
                 arrays["flow_ids"],
                 packets_per_flow=packets_per_flow,
@@ -459,6 +551,23 @@ def build_ready_store(
                 count=len(field_names),
                 bitorder="little",
             )
+            selected_numerical = np.array(
+                arrays["numerical_values"][indices], dtype=np.float32, copy=True
+            )
+            if numerical_mode == "presence_norm_v2" and numerical_fields:
+                if split_name == "train" or not numerical_stats:
+                    for col_idx, field in enumerate(numerical_fields):
+                        pres_col = selected_presence[:, field_index_map[field]] > 0
+                        numerical_stats[field] = fit_observed_log1p_stats(
+                            selected_numerical[:, col_idx], pres_col
+                        )
+                for col_idx, field in enumerate(numerical_fields):
+                    pres_col = selected_presence[:, field_index_map[field]] > 0
+                    selected_numerical[:, col_idx] = standardize_observed_log1p(
+                        selected_numerical[:, col_idx],
+                        pres_col,
+                        numerical_stats[field],
+                    )
             expert_presence = np.column_stack(
                 [
                     selected_presence[:, expert_field_indices[expert]].any(axis=1)
@@ -467,7 +576,7 @@ def build_ready_store(
             ).astype(np.uint8, copy=False)
             output_arrays = {
                 "categorical_values": np.asarray(arrays["categorical_values"][indices], dtype=np.int32),
-                "numerical_values": np.asarray(arrays["numerical_values"][indices], dtype=np.float32),
+                "numerical_values": selected_numerical,
                 "field_presence_bits": selected_presence_bits.astype(np.uint8, copy=False),
                 "expert_presence": expert_presence,
                 "labels": np.asarray(arrays["labels"][indices], dtype=np.int32),
@@ -477,6 +586,10 @@ def build_ready_store(
                 ),
                 "packet_positions": plan.packet_positions,
             }
+            if raw_packet_dir is not None:
+                output_arrays["packet_dir"] = np.asarray(raw_packet_dir[indices], dtype=np.int8)
+            if raw_info_mask is not None:
+                output_arrays["informative_mask"] = np.asarray(raw_info_mask[indices], dtype=np.uint8)
             npz_path = temporary / f"{split_name}.npz"
             np.savez_compressed(npz_path, **output_arrays)
             estimate = estimate_ready_working_set_bytes(
@@ -512,6 +625,19 @@ def build_ready_store(
                 },
             }
 
+        ready_encoding_fingerprints = dict(canonical_manifest["field_encoding_fingerprints"])
+        if numerical_mode != "legacy_bn" and canonical_manifest.get("config_path") and canonical_manifest.get("vocab_path"):
+            cfg_p = Path(str(canonical_manifest["config_path"]))
+            voc_p = Path(str(canonical_manifest["vocab_path"]))
+            if cfg_p.is_file() and voc_p.is_file():
+                ready_encoding_fingerprints = field_encoding_fingerprints(
+                    config_path=cfg_p,
+                    vocab_path=voc_p,
+                    field_names=field_names,
+                    use_port=bool(canonical_manifest["use_port"]),
+                    counter_mode=counter_mode,
+                    numerical_mode=numerical_mode,
+                )
         manifest = {
             "cache_schema_version": CACHE_SCHEMA_VERSION,
             "cache_kind": "ready",
@@ -523,6 +649,9 @@ def build_ready_store(
             "canonical_fingerprint": canonical_manifest["fingerprint"],
             "packets_per_flow": int(packets_per_flow),
             "packet_selection_policy": selection_policy,
+            "counter_mode": counter_mode,
+            "numerical_mode": numerical_mode,
+            "numerical_stats": numerical_stats,
             "field_names": field_names,
             "categorical_fields": categorical_fields,
             "numerical_fields": numerical_fields,
@@ -530,9 +659,7 @@ def build_ready_store(
             "expert_names": expert_names,
             "label_to_id": canonical_manifest["label_to_id"],
             "use_port": canonical_manifest["use_port"],
-            "field_encoding_fingerprints": canonical_manifest[
-                "field_encoding_fingerprints"
-            ],
+            "field_encoding_fingerprints": ready_encoding_fingerprints,
             "splits": split_manifests,
         }
         (temporary / "manifest.json").write_text(
@@ -589,19 +716,37 @@ def resolve_ready_store(
     use_port: bool,
     cache_policy: str = "require",
     split_paths: Mapping[str, Path] | None = None,
+    counter_mode: str = "legacy_raw",
+    numerical_mode: str = "legacy_bn",
 ) -> Path:
     """Resolve a compatible ready cache, optionally building only what is missing."""
 
+    counter_mode = str(counter_mode).strip().lower()
+    numerical_mode = str(numerical_mode).strip().lower()
+    if counter_mode not in VALID_COUNTER_MODES:
+        raise ValueError(f"unsupported counter_mode: {counter_mode!r}")
+    if numerical_mode not in VALID_NUMERICAL_MODES:
+        raise ValueError(f"unsupported numerical_mode: {numerical_mode!r}")
     policy = str(cache_policy).strip().lower()
     if policy not in {"require", "build_if_missing"}:
         raise ValueError(f"unsupported cache_policy: {cache_policy!r}")
     requested_fields = [str(field) for field in field_names]
     requested_labels = sorted(str(label) for label in label_names)
-    requested_encoding = field_encoding_fingerprints(
+    requested_ready_encoding = field_encoding_fingerprints(
         config_path=Path(config_path),
         vocab_path=Path(vocab_path),
         field_names=requested_fields,
         use_port=use_port,
+        counter_mode=counter_mode,
+        numerical_mode=numerical_mode,
+    )
+    requested_canonical_encoding = field_encoding_fingerprints(
+        config_path=Path(config_path),
+        vocab_path=Path(vocab_path),
+        field_names=requested_fields,
+        use_port=use_port,
+        counter_mode=counter_mode,
+        numerical_mode="legacy_bn",
     )
 
     def compatible(manifest: Mapping[str, Any], *, kind: str) -> bool:
@@ -615,8 +760,13 @@ def resolve_ready_store(
             return False
         if not set(requested_fields).issubset(set(manifest.get("field_names", []))):
             return False
+        if str(manifest.get("counter_mode", "legacy_raw")) != counter_mode:
+            return False
+        if kind == "ready" and str(manifest.get("numerical_mode", "legacy_bn")) != numerical_mode:
+            return False
+        expected_enc = requested_ready_encoding if kind == "ready" else requested_canonical_encoding
         cached_encoding = manifest.get("field_encoding_fingerprints", {})
-        return all(cached_encoding.get(field) == value for field, value in requested_encoding.items())
+        return all(cached_encoding.get(field) == value for field, value in expected_enc.items())
 
     ready_root = Path(cache_root) / dataset_name / "ready"
     ready_candidates: list[tuple[int, str, Path]] = []
@@ -669,9 +819,11 @@ def resolve_ready_store(
             label_names=requested_labels,
             cache_root=Path(cache_root),
             use_port=use_port,
+            counter_mode=counter_mode,
         )
     return build_ready_store(
         canonical_dir,
         packets_per_flow=packets_per_flow,
         selection_policy=selection_policy,
+        numerical_mode=numerical_mode,
     )

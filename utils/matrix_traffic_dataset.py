@@ -38,6 +38,11 @@ class MatrixTrafficDataset(GNNTrafficDataset):
         share_memory: bool = True,
         compact_grouped_dispatch: bool = False,
         compact_always_keep_experts: Sequence[str] = ("ip", "tcp_core"),
+        counter_mode: str = "legacy_raw",
+        numerical_mode: str = "legacy_bn",
+        ptg_root_mode: str = "legacy_global_root",
+        sink_in_readout: bool = True,
+        enforce_physical_only_batch: bool = False,
     ) -> None:
         if use_flow_features:
             raise ValueError("model-ready matrix cache v1 does not contain flow features")
@@ -50,11 +55,25 @@ class MatrixTrafficDataset(GNNTrafficDataset):
             self.ready_dir,
             expected_packets_per_flow=expected_packets_per_flow,
         )
+        manifest_counter_mode = str(self.ready_manifest.get("counter_mode", "legacy_raw"))
+        manifest_numerical_mode = str(self.ready_manifest.get("numerical_mode", "legacy_bn"))
+        req_counter_mode = str(counter_mode).strip().lower()
+        req_numerical_mode = str(numerical_mode).strip().lower()
+        if manifest_counter_mode != req_counter_mode:
+            raise ValueError(
+                f"model-ready cache counter_mode mismatch: cache={manifest_counter_mode!r}, requested={req_counter_mode!r}"
+            )
+        if manifest_numerical_mode != req_numerical_mode:
+            raise ValueError(
+                f"model-ready cache numerical_mode mismatch: cache={manifest_numerical_mode!r}, requested={req_numerical_mode!r}"
+            )
         requested_encoding = field_encoding_fingerprints(
             config_path=Path(config_path),
             vocab_path=Path(vocab_path),
             field_names=view_field_names,
             use_port=use_port,
+            counter_mode=req_counter_mode,
+            numerical_mode=req_numerical_mode,
         )
         cached_encoding = self.ready_manifest.get("field_encoding_fingerprints", {})
         incompatible = sorted(
@@ -98,6 +117,13 @@ class MatrixTrafficDataset(GNNTrafficDataset):
             obfuscation_config=None,
             distilled_graph_spec_path=distilled_graph_spec_path,
             static_batch_cache_size=static_batch_cache_size,
+            counter_mode=req_counter_mode,
+            numerical_mode=req_numerical_mode,
+            numerical_stats=self.ready_manifest.get("numerical_stats") or {},
+            fit_packets_per_flow=int(expected_packets_per_flow),
+            ptg_root_mode=ptg_root_mode,
+            sink_in_readout=sink_in_readout,
+            enforce_physical_only_batch=enforce_physical_only_batch,
         )
 
         with np.load(self.ready_dir / f"{split}.npz", allow_pickle=False) as arrays:
@@ -122,6 +148,18 @@ class MatrixTrafficDataset(GNNTrafficDataset):
             cached_field_presence_bits = np.array(
                 arrays["field_presence_bits"], dtype=np.uint8, copy=True
             )
+            if "packet_dir" in arrays.files:
+                self.packet_direction = torch.from_numpy(
+                    np.array(arrays["packet_dir"], dtype=np.int8, copy=True)
+                )
+            else:
+                self.packet_direction = torch.ones(len(self.labels), dtype=torch.int8)
+            if "informative_mask" in arrays.files:
+                self.informative_packet_mask = torch.from_numpy(
+                    np.array(arrays["informative_mask"], dtype=np.uint8, copy=True) > 0
+                )
+            else:
+                self.informative_packet_mask = torch.ones(len(self.labels), dtype=torch.bool)
 
         categorical_fields = list(self.ready_manifest["categorical_fields"])
         numerical_fields = list(self.ready_manifest["numerical_fields"])
@@ -144,6 +182,13 @@ class MatrixTrafficDataset(GNNTrafficDataset):
             field: index
             for index, field in enumerate(self.ready_manifest["field_names"])
         }
+        if numerical_fields:
+            num_pres_cols = [cached_field_presence[:, cached_field_column[f]] for f in numerical_fields]
+            self.numerical_presence_matrix = torch.from_numpy(
+                np.ascontiguousarray(np.column_stack(num_pres_cols), dtype=np.uint8)
+            )
+        else:
+            self.numerical_presence_matrix = torch.empty((len(self.labels), 0), dtype=torch.uint8)
         expert_presence_columns = []
         for expert in self.expert_names:
             real_nodes = list(self.expert_graphs[expert].get("real_nodes", []))
@@ -165,10 +210,13 @@ class MatrixTrafficDataset(GNNTrafficDataset):
             for tensor in (
                 self.categorical_matrix,
                 self.numerical_matrix,
+                self.numerical_presence_matrix,
                 self.labels,
                 self.flow_ids,
                 self.source_row_indices,
                 self.packet_positions,
+                self.packet_direction,
+                self.informative_packet_mask,
                 self.expert_presence_cache,
             ):
                 tensor.share_memory_()
@@ -185,26 +233,49 @@ class MatrixTrafficDataset(GNNTrafficDataset):
         labels = self.labels.index_select(0, idx)
         flow_ids = self.flow_ids.index_select(0, idx)
         packet_positions = self.packet_positions.index_select(0, idx)
+        packet_dir = self.packet_direction.index_select(0, idx)
+        informative_mask = self.informative_packet_mask.index_select(0, idx)
         categorical_batch = self.categorical_matrix.index_select(0, idx)
         numerical_batch = self.numerical_matrix.index_select(0, idx)
+        numerical_pres_batch = (
+            self.numerical_presence_matrix.index_select(0, idx)
+            if self.numerical_mode == "presence_norm_v2"
+            else None
+        )
         batched: Dict[str, Any] = {}
 
         for expert_name, graph_info in self.expert_graphs.items():
             real_nodes = set(graph_info["real_nodes"])
             feature_dict: Dict[str, torch.Tensor] = {}
-            for field_name in graph_info["all_nodes"]:
+            iter_nodes = (
+                graph_info["real_nodes"]
+                if self.enforce_physical_only_batch
+                else graph_info["all_nodes"]
+            )
+            for field_name in iter_nodes:
                 if field_name in real_nodes and field_name in self.categorical_column:
                     feature_dict[field_name] = categorical_batch[
                         :, self.categorical_column[field_name]
                     ].to(dtype=torch.long)
                 elif field_name in real_nodes and field_name in self.numerical_column:
-                    feature_dict[field_name] = numerical_batch[
-                        :, self.numerical_column[field_name]
-                    ]
-                else:
+                    col_idx = self.numerical_column[field_name]
+                    if self.numerical_mode == "presence_norm_v2" and numerical_pres_batch is not None:
+                        feature_dict[field_name] = torch.stack(
+                            [
+                                numerical_batch[:, col_idx],
+                                numerical_pres_batch[:, col_idx].to(dtype=torch.float32),
+                            ],
+                            dim=-1,
+                        )
+                    else:
+                        feature_dict[field_name] = numerical_batch[:, col_idx]
+                elif not self.enforce_physical_only_batch:
                     config_type = self.config.get(field_name, {}).get("type", "categorical")
-                    dtype = torch.float32 if config_type == "numerical" else torch.long
-                    feature_dict[field_name] = torch.zeros(batch_size, dtype=dtype)
+                    if config_type == "numerical" and self.numerical_mode == "presence_norm_v2":
+                        feature_dict[field_name] = torch.zeros((batch_size, 2), dtype=torch.float32)
+                    else:
+                        dtype = torch.float32 if config_type == "numerical" else torch.long
+                        feature_dict[field_name] = torch.zeros(batch_size, dtype=dtype)
 
             num_nodes_per_graph = len(graph_info["all_nodes"])
             edge_index, batch_vec = self._get_batch_structure(
@@ -240,6 +311,8 @@ class MatrixTrafficDataset(GNNTrafficDataset):
 
         batched["flow_ids"] = flow_ids
         batched["packet_positions"] = packet_positions
+        batched["packet_dir"] = packet_dir
+        batched["informative_mask"] = informative_mask
         batched["expert_presence_mask"] = presence_batch
         batched["expert_presence_names"] = list(self.expert_names)
         return batched

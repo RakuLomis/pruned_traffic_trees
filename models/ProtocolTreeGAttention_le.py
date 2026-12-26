@@ -1,11 +1,315 @@
+import math
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GATConv, global_mean_pool
 from models.FieldEmbedding import FieldEmbedding
 from collections import defaultdict
-from typing import Dict, List, Tuple, Any
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple, Any
 import pandas as pd
+
+
+NO_DECAY_KEYWORDS = (
+    "bias",
+    "missing_token",
+    "ssl_mask_token",
+    "feature_mask_logits",
+    "abstract_node_embeddings",
+    "freqs",
+    "norm",
+    "_ln",
+)
+
+
+def is_no_weight_decay_parameter(name: str, param: torch.Tensor) -> bool:
+    lower = str(name).lower()
+    if param.ndim <= 1 or lower.endswith(".bias"):
+        return True
+    return any(token in lower for token in NO_DECAY_KEYWORDS)
+
+
+def build_stabilized_adamw_groups(
+    named_parameters: Iterable[Tuple[str, nn.Parameter]],
+    *,
+    base_lr: float,
+    weight_decay: float,
+    no_decay_gates: bool = False,
+    router_lr_multiplier: float = 1.0,
+    expert_lr_multiplier: float = 1.0,
+    shared_embedding_lr_multiplier: float = 1.0,
+) -> List[Dict[str, Any]]:
+    """Build AdamW parameter groups with optional gate/embedding zero-weight-decay protection."""
+    buckets: Dict[Tuple[str, float, float], List[nn.Parameter]] = {}
+    group_names: Dict[Tuple[str, float, float], str] = {}
+    seen: set[int] = set()
+    for name, param in named_parameters:
+        if id(param) in seen:
+            continue
+        seen.add(id(param))
+        parts = str(name).split(".")
+        if parts[0] == "gating_network":
+            role = "moe_gating"
+            lr_val = float(base_lr) * float(router_lr_multiplier)
+        elif parts[0] == "experts":
+            role = "experts"
+            lr_val = float(base_lr) * float(expert_lr_multiplier)
+        elif parts[0] == "shared_field_embedder":
+            role = "shared_embedding"
+            lr_val = float(base_lr) * float(shared_embedding_lr_multiplier)
+        else:
+            role = "classifier"
+            lr_val = float(base_lr)
+        wd_val = 0.0 if (no_decay_gates and is_no_weight_decay_parameter(name, param)) else float(weight_decay)
+        key = (role, lr_val, wd_val)
+        buckets.setdefault(key, []).append(param)
+        group_names[key] = f"{role}{'_no_wd' if wd_val == 0.0 and no_decay_gates else ''}"
+
+    groups: List[Dict[str, Any]] = []
+    for key, params in buckets.items():
+        role, lr_val, wd_val = key
+        groups.append(
+            {
+                "params": params,
+                "lr": lr_val,
+                "initial_lr": lr_val,
+                "base_lr": lr_val,
+                "weight_decay": wd_val,
+                "group_name": group_names[key],
+                "logical_group": role,
+            }
+        )
+    return groups
+
+
+class ClassBalancedFocalLoss(nn.Module):
+    """Class-balanced Focal Loss (`-alpha_y * (1 - p_y)^gamma * log(p_y)`) for small-sample tail classes."""
+
+    def __init__(
+        self,
+        alpha: Optional[torch.Tensor] = None,
+        gamma: float = 1.5,
+        reduction: str = "mean",
+    ):
+        super().__init__()
+        self.register_buffer("alpha", alpha.float() if alpha is not None else None)
+        self.gamma = float(gamma)
+        self.reduction = str(reduction)
+
+    @staticmethod
+    def compute_alpha_from_flow_labels(
+        flow_ids: torch.Tensor,
+        packet_labels: torch.Tensor,
+        num_classes: int,
+        *,
+        min_weight: float = 0.25,
+        max_weight: float = 4.0,
+    ) -> torch.Tensor:
+        fids = flow_ids.detach().cpu().numpy()
+        lbls = packet_labels.detach().cpu().numpy()
+        _, first_idx = np.unique(fids, return_index=True)
+        flow_lbls = lbls[first_idx]
+        counts = np.bincount(flow_lbls.astype(np.int64), minlength=int(num_classes)).astype(np.float64)
+        total = max(float(counts.sum()), 1.0)
+        raw = np.sqrt(total / (float(num_classes) * np.maximum(counts, 1.0)))
+        clipped = np.clip(raw, float(min_weight), float(max_weight))
+        clipped = clipped / max(float(clipped.mean()), 1e-6)
+        return torch.tensor(clipped, dtype=torch.float32)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        ce = F.cross_entropy(logits, targets, reduction="none")
+        pt = torch.exp(-ce)
+        loss = ((1.0 - pt) ** self.gamma) * ce
+        if self.alpha is not None:
+            alpha = self.alpha.to(device=logits.device, dtype=loss.dtype)
+            loss = alpha[targets] * loss
+        if self.reduction == "sum":
+            return loss.sum()
+        if self.reduction == "none":
+            return loss
+        return loss.mean()
+
+
+class DirectionAwareFlowReadout(nn.Module):
+    """Width-projectable 5-view direction- and informative-packet-aware flow readout (`D -> D/2 -> 5*D/2 -> D -> C`)."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_classes: int,
+        dropout_rate: float = 0.1,
+        max_packets_per_flow: int = 32,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.pool_dim = max(4, self.hidden_dim // 2)
+        self.num_classes = int(num_classes)
+        self.dropout_rate = float(dropout_rate)
+        self.max_packets_per_flow = max(1, int(max_packets_per_flow))
+
+        self.repr_ln = nn.LayerNorm(self.hidden_dim)
+        self.dir_proj = nn.Linear(3, self.hidden_dim, bias=False)
+        nn.init.normal_(self.dir_proj.weight, mean=0.0, std=0.02)
+
+        self.pkt_fc1 = nn.Linear(self.hidden_dim, self.pool_dim)
+        self.pkt_ln1 = nn.LayerNorm(self.pool_dim)
+        self.pkt_drop = nn.Dropout(p=self.dropout_rate)
+        self.pkt_fc2 = nn.Linear(self.pool_dim, self.pool_dim)
+
+        self.flow_ln = nn.LayerNorm(self.pool_dim * 5)
+        self.flow_drop1 = nn.Dropout(p=self.dropout_rate)
+        self.flow_fc1 = nn.Linear(self.pool_dim * 5, self.hidden_dim)
+        self.flow_drop2 = nn.Dropout(p=self.dropout_rate)
+        self.flow_fc2 = nn.Linear(self.hidden_dim, self.num_classes)
+
+    @staticmethod
+    def _masked_amax(
+        h: torch.Tensor,
+        inverse: torch.Tensor,
+        mask: torch.Tensor,
+        num_flows: int,
+    ) -> torch.Tensor:
+        out = torch.full((num_flows, h.size(1)), float("-inf"), dtype=h.dtype, device=h.device)
+        if mask.any():
+            idx = inverse[mask].unsqueeze(-1).expand(-1, h.size(1))
+            out.scatter_reduce_(0, idx, h[mask], reduce="amax", include_self=True)
+        inf_rows = torch.isinf(out)
+        if inf_rows.any():
+            out = out.masked_fill(inf_rows, 0.0)
+        return out
+
+    def forward(
+        self,
+        packet_repr: torch.Tensor,
+        flow_ids: Optional[torch.Tensor] = None,
+        packet_dir: Optional[torch.Tensor] = None,
+        packet_positions: Optional[torch.Tensor] = None,
+        informative_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_pkts = int(packet_repr.size(0))
+        dev_type = packet_repr.device.type if packet_repr.device.type in {"cuda", "cpu"} else "cpu"
+        with torch.autocast(device_type=dev_type, enabled=False):
+            r = self.repr_ln(packet_repr.float())
+            if flow_ids is None:
+                flow_ids_eff = torch.arange(n_pkts, device=r.device, dtype=torch.long)
+            else:
+                flow_ids_eff = flow_ids.to(device=r.device, dtype=torch.long)
+
+            d_sign = (
+                packet_dir.to(device=r.device, dtype=r.dtype)
+                if packet_dir is not None
+                else torch.ones(n_pkts, device=r.device, dtype=r.dtype)
+            )
+            p_pos = (
+                packet_positions.to(device=r.device, dtype=r.dtype)
+                if packet_positions is not None
+                else torch.zeros(n_pkts, device=r.device, dtype=r.dtype)
+            )
+            denom = math.log(float(self.max_packets_per_flow) + 1.0)
+            pos_ctx = torch.stack(
+                [
+                    d_sign,
+                    torch.log1p(p_pos.clamp_min(0.0)) / max(denom, 1.0),
+                    (p_pos < 8.0).to(dtype=r.dtype),
+                ],
+                dim=-1,
+            )
+            x_ctx = r + self.dir_proj(pos_ctx)
+            h = F.gelu(self.pkt_ln1(self.pkt_fc1(x_ctx)))
+            h = F.gelu(self.pkt_fc2(self.pkt_drop(h)))
+
+            unique_flows, inv = torch.unique(flow_ids_eff, sorted=False, return_inverse=True)
+            num_flows = int(unique_flows.numel())
+            if num_flows == 0:
+                empty_logits = torch.empty((0, self.num_classes), device=r.device, dtype=r.dtype)
+                return empty_logits, empty_logits, inv, r
+
+            all_mask = torch.ones(n_pkts, dtype=torch.bool, device=r.device)
+            max_all = self._masked_amax(h, inv, all_mask, num_flows)
+            max_pos = self._masked_amax(h, inv, d_sign > 0.0, num_flows)
+            max_neg = self._masked_amax(h, inv, d_sign < 0.0, num_flows)
+            max_early = self._masked_amax(h, inv, p_pos < 8.0, num_flows)
+
+            sum_all = torch.zeros((num_flows, h.size(1)), dtype=h.dtype, device=h.device)
+            sum_all.index_add_(0, inv, h)
+            cnt_all = torch.bincount(inv, minlength=num_flows).clamp_min(1).to(h.dtype).unsqueeze(-1)
+            mean_all = sum_all / cnt_all
+
+            if informative_mask is not None:
+                info_m = informative_mask.to(device=r.device, dtype=torch.bool)
+                if info_m.any():
+                    sum_info = torch.zeros((num_flows, h.size(1)), dtype=h.dtype, device=h.device)
+                    inv_info = inv[info_m]
+                    sum_info.index_add_(0, inv_info, h[info_m])
+                    cnt_info = torch.bincount(inv_info, minlength=num_flows).to(h.dtype).unsqueeze(-1)
+                    mean_view = torch.where(cnt_info > 0.0, sum_info / cnt_info.clamp_min(1.0), mean_all)
+                else:
+                    mean_view = mean_all
+            else:
+                mean_view = mean_all
+
+            pooled = torch.cat([max_all, max_pos, max_neg, max_early, mean_view], dim=-1)
+            u_flow = F.gelu(self.flow_fc1(self.flow_drop1(self.flow_ln(pooled))))
+            flow_logits = self.flow_fc2(self.flow_drop2(u_flow))
+            broadcast_pkt_logits = flow_logits.index_select(0, inv)
+            return broadcast_pkt_logits, flow_logits, inv, r
+
+
+def score_flow_readout_hidden_channels(head: DirectionAwareFlowReadout) -> torch.Tensor:
+    """Return L2 channel importance scores [D] from DirectionAwareFlowReadout."""
+    scores = torch.zeros(int(head.hidden_dim), dtype=torch.float64)
+    scores += head.repr_ln.weight.detach().float().cpu().pow(2).double()
+    scores += head.dir_proj.weight.detach().float().cpu().pow(2).sum(dim=1).double()
+    scores += head.pkt_fc1.weight.detach().float().cpu().pow(2).sum(dim=0).double()
+    scores += head.flow_fc1.weight.detach().float().cpu().pow(2).sum(dim=1).double()
+    scores += head.flow_fc2.weight.detach().float().cpu().pow(2).sum(dim=0).double()
+    return scores
+
+
+def project_flow_readout_head(
+    student_head: DirectionAwareFlowReadout,
+    teacher_head: DirectionAwareFlowReadout,
+    hidden_idx: torch.Tensor,
+) -> List[int]:
+    """Project all parameters of DirectionAwareFlowReadout from teacher width D_t to student width D_s."""
+    dev = next(teacher_head.parameters()).device
+    h_idx = hidden_idx.to(device=dev, dtype=torch.long)
+    dp_t = int(teacher_head.pool_dim)
+    dp_s = int(student_head.pool_dim)
+    if dp_s > dp_t:
+        raise ValueError(f"Student pool_dim={dp_s} cannot exceed teacher pool_dim={dp_t}")
+
+    pool_scores = (
+        teacher_head.pkt_fc1.weight.detach().float().cpu().pow(2).sum(dim=1).double()
+        + teacher_head.pkt_ln1.weight.detach().float().cpu().pow(2).double()
+        + teacher_head.pkt_fc2.weight.detach().float().cpu().pow(2).sum(dim=1).double()
+        + teacher_head.pkt_fc2.weight.detach().float().cpu().pow(2).sum(dim=0).double()
+        + teacher_head.flow_fc1.weight.detach().float().cpu().view(int(teacher_head.hidden_dim), 5, dp_t).pow(2).sum(dim=(0, 1)).double()
+    )
+    pool_idx_cpu = torch.topk(pool_scores, k=dp_s, largest=True).indices.sort().values.to(dtype=torch.long)
+    pool_idx = pool_idx_cpu.to(device=dev)
+    pool_idx_5 = torch.cat([pool_idx + view_i * dp_t for view_i in range(5)], dim=0)
+
+    with torch.no_grad():
+        student_head.repr_ln.weight.copy_(teacher_head.repr_ln.weight[h_idx])
+        student_head.repr_ln.bias.copy_(teacher_head.repr_ln.bias[h_idx])
+        student_head.dir_proj.weight.copy_(teacher_head.dir_proj.weight[h_idx, :])
+
+        student_head.pkt_fc1.weight.copy_(teacher_head.pkt_fc1.weight[pool_idx][:, h_idx])
+        student_head.pkt_fc1.bias.copy_(teacher_head.pkt_fc1.bias[pool_idx])
+        student_head.pkt_ln1.weight.copy_(teacher_head.pkt_ln1.weight[pool_idx])
+        student_head.pkt_ln1.bias.copy_(teacher_head.pkt_ln1.bias[pool_idx])
+        student_head.pkt_fc2.weight.copy_(teacher_head.pkt_fc2.weight[pool_idx][:, pool_idx])
+        student_head.pkt_fc2.bias.copy_(teacher_head.pkt_fc2.bias[pool_idx])
+
+        student_head.flow_ln.weight.copy_(teacher_head.flow_ln.weight[pool_idx_5])
+        student_head.flow_ln.bias.copy_(teacher_head.flow_ln.bias[pool_idx_5])
+        student_head.flow_fc1.weight.copy_(teacher_head.flow_fc1.weight[h_idx][:, pool_idx_5])
+        student_head.flow_fc1.bias.copy_(teacher_head.flow_fc1.bias[h_idx])
+        student_head.flow_fc2.weight.copy_(teacher_head.flow_fc2.weight[:, h_idx])
+        student_head.flow_fc2.bias.copy_(teacher_head.flow_fc2.bias)
+
+    return [int(x) for x in pool_idx_cpu.tolist()]
 
 
 # ============================================================
@@ -126,15 +430,25 @@ class PTGAMiniExpert(nn.Module):
                  hidden_dim: int = 128, 
                  num_heads: int = 4, 
                  dropout_rate: float = 0.3,
-                 ssl_mask_semantics: str = "zero_legacy"):
+                 ssl_mask_semantics: str = "zero_legacy",
+                 readout_node_indices: Optional[List[int]] = None,
+                 node_roles: Optional[Dict[str, str]] = None,
+                 enforce_node_roles: bool = False):
         
         super().__init__()
         
         self.field_embedder = field_embedder
         self.hidden_dim = hidden_dim
         self.dropout_rate = dropout_rate
-        self.node_fields = node_fields_list
+        self.node_fields = list(node_fields_list)
         self.num_nodes = len(self.node_fields)
+        self.node_roles = dict(node_roles) if node_roles is not None else None
+        self.enforce_node_roles = bool(enforce_node_roles) and (self.node_roles is not None)
+        self.readout_node_indices = (
+            list(range(self.num_nodes))
+            if readout_node_indices is None
+            else [int(i) for i in readout_node_indices]
+        )
         self.ssl_mask_semantics = str(ssl_mask_semantics).strip().lower()
         if self.ssl_mask_semantics not in {"zero_legacy", "explicit_token"}:
             raise ValueError(
@@ -232,6 +546,12 @@ class PTGAMiniExpert(nn.Module):
                 'original_graph_count',
             ]
         }
+        if self.enforce_node_roles and self.node_roles is not None:
+            batch_dict = {
+                key: val
+                for key, val in batch_dict.items()
+                if self.node_roles.get(key) == "physical"
+            }
 
         embedded_vectors = self.field_embedder(batch_dict)
         aligned_vectors = self._align_fused(embedded_vectors)
@@ -270,6 +590,9 @@ class PTGAMiniExpert(nn.Module):
         for node_idx, field_name in enumerate(self.node_fields):
 
             vec = aligned_vectors.get(field_name)
+            if self.enforce_node_roles and self.node_roles is not None:
+                if self.node_roles.get(field_name) == "physical" and vec is None:
+                    raise ValueError(f"Physical node {field_name!r} is missing field embedding in batch")
 
             if vec is not None:
                 field_mask = ssl_mask_by_field.get(field_name)
@@ -278,7 +601,6 @@ class PTGAMiniExpert(nn.Module):
                     vec = torch.where(field_mask.unsqueeze(-1), token, vec)
                 node_feature_list.append(vec)
             else:
-                # 使用该节点专属 token
                 token = self.abstract_node_embeddings(
                     torch.tensor(node_idx, device=device)
                 )
@@ -288,9 +610,6 @@ class PTGAMiniExpert(nn.Module):
         stacked_x = torch.stack(node_feature_list, dim=1)  # [B, N, D]
         stacked_x = self.align_norm(stacked_x)
 
-        # ============================================================
-        # Feature gating
-        # ============================================================
         feature_gate = torch.sigmoid(self.feature_mask_logits)
         mask = feature_gate.view(1, -1, 1)
         stacked_x = stacked_x * mask
@@ -305,7 +624,11 @@ class PTGAMiniExpert(nn.Module):
         x = F.elu(x)
         x = self.conv2(x, edge_index)
 
-        graph_embedding = global_mean_pool(x, batch_idx, size=B)
+        if len(self.readout_node_indices) == self.num_nodes:
+            graph_embedding = global_mean_pool(x, batch_idx, size=B)
+        else:
+            sel = torch.tensor(self.readout_node_indices, device=device, dtype=torch.long)
+            graph_embedding = x.view(B, self.num_nodes, self.hidden_dim).index_select(1, sel).mean(dim=1)
 
         return graph_embedding, feature_gate
 
@@ -327,22 +650,49 @@ class HierarchicalMoE(nn.Module):
                  num_heads: int = 4,
                  dropout_rate: float = 0.3,
                  expert_gate_noise_std: float = 0.0,
-                 ssl_mask_semantics: str = "zero_legacy"):
+                 ssl_mask_semantics: str = "zero_legacy",
+                 numerical_mode: str = "legacy_bn",
+                 ngi_salience_mode: str = "legacy_all_sigmoid",
+                 ngi_temperature: float = 0.2,
+                 flow_readout_mode: str = "legacy_mean_logits",
+                 max_packets_per_flow: int = 32,
+                 prune_unused_field_embedders: bool = False):
 
         super().__init__()
 
         self.use_flow_features = use_flow_features
-        self.hidden_dim = hidden_dim
+        self.hidden_dim = int(hidden_dim)
+        self.num_classes = int(num_classes)
         self.expert_gate_noise_std = float(expert_gate_noise_std)
         self.ssl_mask_semantics = str(ssl_mask_semantics).strip().lower()
+        self.numerical_mode = str(numerical_mode).strip().lower()
+        self.ngi_salience_mode = str(ngi_salience_mode).strip().lower()
+        if self.ngi_salience_mode not in {"legacy_all_sigmoid", "physical_temp_ngi_v2"}:
+            raise ValueError(f"Unsupported ngi_salience_mode: {self.ngi_salience_mode!r}")
+        self.ngi_temperature = float(max(ngi_temperature, 1e-4))
+        self.flow_readout_mode = str(flow_readout_mode).strip().lower()
+        if self.flow_readout_mode not in {"legacy_mean_logits", "direction_5view_v2"}:
+            raise ValueError(f"Unsupported flow_readout_mode: {self.flow_readout_mode!r}")
+        self.max_packets_per_flow = max(1, int(max_packets_per_flow))
+        self.prune_unused_field_embedders = bool(prune_unused_field_embedders)
 
-        self.shared_field_embedder = FieldEmbedding(config_path, vocab_path)
+        self.shared_field_embedder = FieldEmbedding(
+            config_path,
+            vocab_path,
+            numerical_mode=self.numerical_mode,
+        )
 
-        # -----------------------------
-        # 初始化 GNN 专家
-        # -----------------------------
         self.experts = nn.ModuleDict()
+        self.expert_node_roles: Dict[str, Dict[str, str]] = {}
         for name, graph_info in expert_graph_info.items():
+            real_set = set(str(x) for x in graph_info.get("real_nodes", []))
+            roles = dict(graph_info.get("node_roles") or {})
+            if not roles:
+                roles = {
+                    str(n): ("physical" if str(n) in real_set else "abstract")
+                    for n in graph_info["all_nodes"]
+                }
+            self.expert_node_roles[name] = roles
             self.experts[name] = PTGAMiniExpert(
                 field_embedder=self.shared_field_embedder,
                 node_fields_list=graph_info['all_nodes'],
@@ -351,6 +701,9 @@ class HierarchicalMoE(nn.Module):
                 num_heads=num_heads,
                 dropout_rate=dropout_rate,
                 ssl_mask_semantics=self.ssl_mask_semantics,
+                readout_node_indices=graph_info.get("readout_node_indices"),
+                node_roles=roles,
+                enforce_node_roles=bool(graph_info.get("enforce_node_roles", False)),
             )
 
         self.gnn_expert_names = sorted(list(self.experts.keys()))
@@ -358,9 +711,6 @@ class HierarchicalMoE(nn.Module):
         self.num_total_experts = self.num_gnn_experts + \
                                  (1 if self.use_flow_features else 0)
 
-        # -----------------------------
-        # Flow expert
-        # -----------------------------
         if self.use_flow_features:
             self.flow_stats_embedder = nn.Sequential(
                 nn.LayerNorm(num_flow_features),
@@ -371,30 +721,148 @@ class HierarchicalMoE(nn.Module):
             )
             self.flow_output_norm = nn.LayerNorm(hidden_dim)
 
-        # -----------------------------
-        # ===== MODIFIED: 动态 gating =====
-        # -----------------------------
         total_concat_dim = hidden_dim * self.num_total_experts
+        gate_mid = max(1, hidden_dim // 2)
 
         self.gating_network = nn.Sequential(
-            nn.Linear(total_concat_dim, hidden_dim // 2),
+            nn.Linear(total_concat_dim, gate_mid),
             nn.ReLU(),
-            nn.Linear(hidden_dim // 2, self.num_total_experts)
+            nn.Linear(gate_mid, self.num_total_experts)
         )
 
-        # 缓存最近一次 expert weights（用于 get_expert_importance）
         self._latest_expert_weights = None
+        self._latest_router_logits: Optional[torch.Tensor] = None
+        self._latest_router_presence_mask: Optional[torch.Tensor] = None
+        self._latest_flow_logits: Optional[torch.Tensor] = None
+        self._latest_flow_inverse: Optional[torch.Tensor] = None
+        self._latest_normed_packet_repr: Optional[torch.Tensor] = None
 
-        # -----------------------------
-        # 分类头
-        # -----------------------------
-        self.aggregator = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, hidden_dim * 2),
-            nn.LeakyReLU(),
-            nn.Dropout(p=dropout_rate),
-            nn.Linear(hidden_dim * 2, num_classes)
-        )
+        if self.flow_readout_mode == "direction_5view_v2":
+            self.flow_readout_head: Optional[DirectionAwareFlowReadout] = DirectionAwareFlowReadout(
+                hidden_dim=self.hidden_dim,
+                num_classes=self.num_classes,
+                dropout_rate=dropout_rate,
+                max_packets_per_flow=self.max_packets_per_flow,
+            )
+            self.aggregator = None
+        else:
+            self.flow_readout_head = None
+            self.aggregator = nn.Sequential(
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, hidden_dim * 2),
+                nn.LeakyReLU(),
+                nn.Dropout(p=dropout_rate),
+                nn.Linear(hidden_dim * 2, num_classes)
+            )
+
+        if self.prune_unused_field_embedders:
+            active_phys: set[str] = set()
+            for name, roles in self.expert_node_roles.items():
+                for node_name, role in roles.items():
+                    if role == "physical":
+                        active_phys.add(str(node_name))
+            self.shared_field_embedder.prune_to_fields(active_phys)
+
+    def _compute_output_logits(
+        self,
+        weighted_sum: torch.Tensor,
+        batch_dict: Mapping[str, Any],
+    ) -> torch.Tensor:
+        flow_head = getattr(self, "flow_readout_head", None)
+        if flow_head is not None:
+            broadcast_logits, flow_logits, inv, normed_r = flow_head(
+                weighted_sum,
+                flow_ids=batch_dict.get("flow_ids"),
+                packet_dir=batch_dict.get("packet_dir"),
+                packet_positions=batch_dict.get("packet_positions"),
+                informative_mask=batch_dict.get("informative_mask"),
+            )
+            self._latest_flow_logits = flow_logits
+            self._latest_flow_inverse = inv
+            self._latest_normed_packet_repr = normed_r if self.training else None
+            return broadcast_logits
+        self._latest_flow_logits = None
+        self._latest_flow_inverse = None
+        self._latest_normed_packet_repr = None
+        assert self.aggregator is not None
+        return self.aggregator(weighted_sum)
+
+    def compute_informative_packet_aux_loss(
+        self,
+        packet_labels: torch.Tensor,
+        informative_mask: Optional[torch.Tensor],
+        loss_fn: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        """Compute zero-extra-parameter auxiliary packet supervision strictly on informative packets."""
+        if self.flow_readout_head is None or self._latest_normed_packet_repr is None:
+            return packet_labels.new_zeros((), dtype=torch.float32)
+        r = self._latest_normed_packet_repr
+        if informative_mask is not None:
+            mask = informative_mask.to(device=r.device, dtype=torch.bool)
+            if not mask.any():
+                return r.sum() * 0.0
+            r_sel = r[mask]
+            y_sel = packet_labels.to(device=r.device)[mask]
+        else:
+            r_sel = r
+            y_sel = packet_labels.to(device=r.device)
+        pkt_logits = self.flow_readout_head.flow_fc2(r_sel)
+        if loss_fn is not None:
+            return loss_fn(pkt_logits.float(), y_sel)
+        return F.cross_entropy(pkt_logits.float(), y_sel)
+
+    def compute_router_anticollapse_loss(
+        self,
+        *,
+        z_weight: float = 0.005,
+        floor_weight: float = 0.25,
+        floor_tau: float = 0.25,
+    ) -> torch.Tensor:
+        """Sparse-presence-aware router logit z-loss + active utilization floor penalty."""
+        u = self._latest_router_logits
+        if u is None:
+            dev = next(self.parameters()).device
+            return torch.zeros((), device=dev, dtype=torch.float32)
+        uf = u.float()
+        mask = self._latest_router_presence_mask
+        if mask is None:
+            mask_f = torch.ones_like(uf)
+        else:
+            mask_f = mask.to(device=uf.device, dtype=torch.float32)
+        active_denom = mask_f.sum().clamp_min(1.0)
+        z_loss = ((uf ** 2) * mask_f).sum() / active_denom
+        g = torch.sigmoid(uf)
+        per_exp_counts = mask_f.sum(dim=0)
+        active_experts = per_exp_counts > 0.0
+        if active_experts.any():
+            mean_active_g = (g[:, active_experts] * mask_f[:, active_experts]).sum(dim=0) / per_exp_counts[active_experts].clamp_min(1.0)
+            floor_loss = F.relu(float(floor_tau) - mean_active_g).pow(2).mean()
+        else:
+            floor_loss = uf.new_zeros((), dtype=torch.float32)
+        return float(z_weight) * z_loss + float(floor_weight) * floor_loss
+
+    def compute_field_gate_entropy(
+        self,
+        gates: Optional[Mapping[str, torch.Tensor]] = None,
+        *,
+        physical_only: bool = True,
+    ) -> torch.Tensor:
+        """Mean binary Shannon entropy over intra-expert field gates."""
+        dev = next(self.parameters()).device
+        eps = 1e-7
+        terms: List[torch.Tensor] = []
+        for name, exp in self.experts.items():
+            g = gates[name] if (gates is not None and name in gates) else torch.sigmoid(exp.feature_mask_logits)
+            if physical_only and name in self.expert_node_roles:
+                roles = self.expert_node_roles[name]
+                phys_idx = [i for i, n in enumerate(exp.node_fields) if roles.get(n) == "physical"]
+                if phys_idx:
+                    g = g[torch.tensor(phys_idx, device=g.device, dtype=torch.long)]
+            gf = g.float().clamp(eps, 1.0 - eps)
+            terms.append((-(gf * torch.log(gf) + (1.0 - gf) * torch.log(1.0 - gf))).mean())
+        if not terms:
+            return torch.zeros((), device=dev, dtype=torch.float32)
+        return torch.stack(terms).sum()
 
     # =========================================================
     # Forward
@@ -439,19 +907,20 @@ class HierarchicalMoE(nn.Module):
         # 3️⃣ 动态 gating
         z_concat = torch.cat(expert_embeddings, dim=1)
         gating_logits = self.gating_network(z_concat)
+        self._latest_router_logits = gating_logits
         expert_weights = torch.sigmoid(gating_logits)
         if self.training and self.expert_gate_noise_std > 0.0:
             noise = torch.randn_like(expert_weights) * self.expert_gate_noise_std
             expert_weights = torch.clamp(expert_weights + noise, 0.0, 1.0)
 
-        # 缓存当前 batch 的 expert weights
+        self._latest_router_presence_mask = torch.ones_like(expert_weights).detach()
         self._latest_expert_weights = expert_weights.detach()
 
         # 4️⃣ 加权融合
         stacked = torch.stack(expert_embeddings, dim=1)
         weighted_sum = torch.sum(stacked * expert_weights.unsqueeze(-1), dim=1)
 
-        logits = self.aggregator(weighted_sum)
+        logits = self._compute_output_logits(weighted_sum, batch_dict)
 
         moe_details = None
         if return_moe_details:
@@ -485,26 +954,53 @@ class HierarchicalMoE(nn.Module):
     # Feature Importance（保持原接口）
     # =========================================================
 
-    def get_feature_importance(self) -> Dict[str, 'pd.DataFrame']:
-
-        import pandas as pd
-
+    def get_feature_importance(
+        self,
+        mode: Optional[str] = None,
+        tau: Optional[float] = None,
+    ) -> Dict[str, 'pd.DataFrame']:
+        effective_mode = str(mode or self.ngi_salience_mode).strip().lower()
+        temp = float(tau if tau is not None else self.ngi_temperature)
         reports = {}
 
         for name, expert_model in self.experts.items():
             with torch.no_grad():
-                weights = torch.sigmoid(
-                    expert_model.feature_mask_logits
-                ).cpu().numpy()
+                raw_gates = torch.sigmoid(expert_model.feature_mask_logits).detach().cpu().numpy()
 
-            df = pd.DataFrame({
-                'feature_name': expert_model.node_fields,
-                'importance_score': weights
-            })
+            nodes = list(expert_model.node_fields)
+            if effective_mode == "physical_temp_ngi_v2":
+                roles = self.expert_node_roles.get(name, {})
+                phys_idx = [i for i, n in enumerate(nodes) if roles.get(n) == "physical"]
+                if not phys_idx:
+                    phys_idx = list(range(len(nodes)))
+                g_phys = raw_gates[phys_idx].astype(np.float64)
+                scaled = (g_phys - np.max(g_phys)) / max(temp, 1e-6)
+                exp_s = np.exp(scaled)
+                ngi_phys = exp_s / np.maximum(exp_s.sum(), 1e-12)
+                p_clip = np.clip(ngi_phys, 1e-12, 1.0)
+                gcs = float(-np.sum(p_clip * np.log(p_clip)))
+                gcr = float(np.log(len(phys_idx)) / max(gcs, 1e-12)) if len(phys_idx) > 1 else 1.0
+                df = pd.DataFrame(
+                    {
+                        "feature_name": [nodes[i] for i in phys_idx],
+                        "importance_score": ngi_phys.astype(np.float64),
+                        "raw_gate_sigmoid": g_phys,
+                        "within_expert_phys_ngi": ngi_phys.astype(np.float64),
+                        "uniform_lift": (len(phys_idx) * ngi_phys).astype(np.float64),
+                        "expert_phys_gcr": gcr,
+                    }
+                )
+            else:
+                df = pd.DataFrame(
+                    {
+                        "feature_name": nodes,
+                        "importance_score": raw_gates,
+                    }
+                )
 
             reports[name] = df.sort_values(
-                by='importance_score',
-                ascending=False
+                by="importance_score",
+                ascending=False,
             ).reset_index(drop=True)
 
         return reports

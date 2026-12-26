@@ -5,6 +5,38 @@ import os
 from tqdm import tqdm
 from typing import Dict
 
+
+class PresenceNumericalEmbedding(nn.Module):
+    """BatchNorm-free multi-frequency periodic + linear numerical encoder with explicit missingness token."""
+
+    def __init__(self, embedding_dim: int, num_frequencies: int = 4):
+        super().__init__()
+        self.embedding_dim = int(embedding_dim)
+        self.num_frequencies = int(num_frequencies)
+        self.freqs = nn.Parameter(torch.linspace(0.25, 2.0, num_frequencies).unsqueeze(0))
+        in_dim = 1 + 2 * num_frequencies
+        mid_dim = max(self.embedding_dim * 2, 8)
+        self.present_proj = nn.Sequential(
+            nn.Linear(in_dim, mid_dim),
+            nn.GELU(),
+            nn.Linear(mid_dim, self.embedding_dim),
+        )
+        self.missing_token = nn.Parameter(torch.zeros(1, self.embedding_dim))
+        nn.init.normal_(self.missing_token, mean=0.0, std=0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim == 1:
+            z = x.unsqueeze(1).float()
+            present = torch.ones_like(z)
+        else:
+            z = x[:, 0:1].float()
+            present = x[:, 1:2].float()
+        angles = z * self.freqs
+        feat = torch.cat([z, torch.sin(angles), torch.cos(angles)], dim=-1)
+        present_vec = self.present_proj(feat)
+        return present * present_vec + (1.0 - present) * self.missing_token
+
+
 class _AddressEmbedding(nn.Module):
     """
     一个内部辅助模块，专门用于处理地址类型（IPv4, MAC）的嵌入。
@@ -72,8 +104,11 @@ class FieldEmbedding(nn.Module):
     主嵌入模块。
     根据YAML配置文件，为数据帧中的所有字段创建合适的嵌入层。
     """
-    def __init__(self, config_path, vocab_path):
+    def __init__(self, config_path, vocab_path, numerical_mode: str = "legacy_bn"):
         super().__init__()
+        self.numerical_mode = str(numerical_mode).strip().lower()
+        if self.numerical_mode not in {"legacy_bn", "presence_norm_v2"}:
+            raise ValueError(f"Unsupported numerical_mode: {self.numerical_mode!r}")
         
         # 1. 加载YAML配置文件
         with open(config_path, 'r') as f:
@@ -139,11 +174,13 @@ class FieldEmbedding(nn.Module):
                 
             elif field_type == 'numerical':
                 embedding_dim = field_config['embedding_dim']
-                layer = nn.Sequential(
-                    nn.BatchNorm1d(1),
-                    nn.Linear(1, embedding_dim)
-                )
-                # layer = nn.Linear(1, embedding_dim)
+                if self.numerical_mode == "presence_norm_v2":
+                    layer = PresenceNumericalEmbedding(embedding_dim)
+                else:
+                    layer = nn.Sequential(
+                        nn.BatchNorm1d(1),
+                        nn.Linear(1, embedding_dim)
+                    )
                 output_dim = embedding_dim
 
             elif field_type == 'address_ipv4':
@@ -177,6 +214,17 @@ class FieldEmbedding(nn.Module):
                 self.total_embedding_dim += output_dim
                 # --------------------------------------------        
 
+    def prune_to_fields(self, active_fields) -> int:
+        """Remove unreferenced field embedders not present in `active_fields` while preserving active weights."""
+        keep_fields = {str(f) for f in active_fields}
+        keep_keys = {self.field_to_key_map[f] for f in keep_fields if f in self.field_to_key_map}
+        removed = 0
+        for layer_key in list(self.embedding_layers.keys()):
+            if layer_key not in keep_keys:
+                del self.embedding_layers[layer_key]
+                removed += 1
+        return removed
+
     def forward(self, batch_data_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """
         前向传播。
@@ -200,13 +248,14 @@ class FieldEmbedding(nn.Module):
                     target_device = next(layer.parameters()).device
                     input_tensor = torch.tensor(input_tensor, dtype=torch.long, device=target_device)
             
+                elif isinstance(layer, PresenceNumericalEmbedding):
+                    input_tensor = input_tensor.float()
                 # 检查这是否是我们的“数值型”Sequential块 (BatchNorm -> Linear)
                 elif isinstance(layer, nn.Sequential) and isinstance(layer[0], nn.BatchNorm1d):
-                    # 
-                    # 1. 确保输入是 2D: [B] -> [B, 1]
-                    if input_tensor.dim() == 1:
+                    if input_tensor.dim() == 2 and input_tensor.size(1) == 2:
+                        input_tensor = input_tensor[:, 0:1]
+                    elif input_tensor.dim() == 1:
                         input_tensor = input_tensor.unsqueeze(1) 
-                    # 2. 确保类型是 float (这一步在 GNNTrafficDataset 中已完成，但双重保险无害)
                     input_tensor = input_tensor.float()             
                 elif isinstance(layer, nn.Linear):
                     input_tensor = input_tensor.view(-1, 1).float()

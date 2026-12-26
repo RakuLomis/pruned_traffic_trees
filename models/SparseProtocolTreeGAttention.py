@@ -226,6 +226,8 @@ class SparseHierarchicalMoE(HierarchicalMoE):
 
         z_concat = torch.cat(expert_embeddings, dim=1)
         gating_logits = self.gating_network(z_concat)
+        self._latest_router_logits = gating_logits
+        self._latest_router_presence_mask = total_sparse_mask.detach()
         expert_weights = torch.sigmoid(gating_logits)
         if self.training and self.expert_gate_noise_std > 0.0:
             noise = torch.randn_like(expert_weights) * self.expert_gate_noise_std
@@ -240,7 +242,7 @@ class SparseHierarchicalMoE(HierarchicalMoE):
 
         stacked = torch.stack(expert_embeddings, dim=1)
         weighted_sum = torch.sum(stacked * expert_weights.unsqueeze(-1), dim=1)
-        logits = self.aggregator(weighted_sum)
+        logits = self._compute_output_logits(weighted_sum, batch_dict)
 
         if self.collect_runtime_stats:
             active_counts = presence_mask.sum(dim=1).detach()

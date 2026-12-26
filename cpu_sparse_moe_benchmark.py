@@ -90,6 +90,15 @@ class CPUSparseMoEConfig:
     data_quality_audit_path: Optional[str] = None
     require_data_quality_audit: bool = True
     ssl_mask_semantics: str = "zero_legacy"
+    counter_mode: str = "legacy_raw"
+    numerical_mode: str = "legacy_bn"
+    ptg_root_mode: str = "legacy_root"
+    sink_in_readout: bool = True
+    enforce_physical_only_batch: bool = False
+    ngi_salience_mode: str = "legacy_all_sigmoid"
+    ngi_temperature: float = 0.2
+    flow_readout_mode: str = "legacy_mean_logits"
+    prune_unused_field_embedders: bool = False
 
     run_dir: str = GLOBAL_RUN_DIR
     sparse_full_ckpt_path: Optional[str] = GLOBAL_SPARSE_FULL_CKPT_PATH
@@ -232,6 +241,15 @@ def to_sparse_cfg(cfg: CPUSparseMoEConfig) -> SparseV0Config:
         data_quality_audit_path=cfg.data_quality_audit_path,
         require_data_quality_audit=cfg.require_data_quality_audit,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        counter_mode=cfg.counter_mode,
+        numerical_mode=cfg.numerical_mode,
+        ptg_root_mode=cfg.ptg_root_mode,
+        sink_in_readout=cfg.sink_in_readout,
+        enforce_physical_only_batch=cfg.enforce_physical_only_batch,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        flow_readout_mode=cfg.flow_readout_mode,
+        prune_unused_field_embedders=cfg.prune_unused_field_embedders,
         run_dir=cfg.run_dir,
         full_ckpt_path=cfg.sparse_full_ckpt_path,
         distilled_ckpt_path=cfg.distilled_ckpt_path,
@@ -380,6 +398,15 @@ def make_cpu_e2e_cfg(cfg: CPUSparseMoEConfig, hidden_dim: int) -> E2EConfig:
         data_quality_audit_path=cfg.data_quality_audit_path,
         require_data_quality_audit=cfg.require_data_quality_audit,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        counter_mode=cfg.counter_mode,
+        numerical_mode=cfg.numerical_mode,
+        ptg_root_mode=cfg.ptg_root_mode,
+        sink_in_readout=cfg.sink_in_readout,
+        enforce_physical_only_batch=cfg.enforce_physical_only_batch,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        flow_readout_mode=cfg.flow_readout_mode,
+        prune_unused_field_embedders=cfg.prune_unused_field_embedders,
         enabled_layers=cfg.enabled_layers,
         use_ip_address=cfg.use_ip_address,
         use_mac_address=cfg.use_mac_address,
@@ -903,6 +930,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "data_quality_audit_path": e2e_cfg.data_quality_audit_path,
             "require_data_quality_audit": e2e_cfg.require_data_quality_audit,
             "ssl_mask_semantics": e2e_cfg.ssl_mask_semantics,
+            "counter_mode": e2e_cfg.counter_mode,
+            "numerical_mode": e2e_cfg.numerical_mode,
+            "ptg_root_mode": e2e_cfg.ptg_root_mode,
+            "sink_in_readout": e2e_cfg.sink_in_readout,
+            "enforce_physical_only_batch": e2e_cfg.enforce_physical_only_batch,
+            "ngi_salience_mode": e2e_cfg.ngi_salience_mode,
+            "ngi_temperature": e2e_cfg.ngi_temperature,
+            "flow_readout_mode": e2e_cfg.flow_readout_mode,
+            "prune_unused_field_embedders": e2e_cfg.prune_unused_field_embedders,
             "enabled_layers": e2e_cfg.enabled_layers,
             "use_ip_address": e2e_cfg.use_ip_address,
             "use_mac_address": e2e_cfg.use_mac_address,

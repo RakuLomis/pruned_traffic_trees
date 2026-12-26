@@ -18,7 +18,13 @@ import yaml
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from models.ProtocolTreeGAttention_le import HierarchicalMoE
+from models.ProtocolTreeGAttention_le import (
+    ClassBalancedFocalLoss,
+    HierarchicalMoE,
+    build_stabilized_adamw_groups,
+    project_flow_readout_head,
+    score_flow_readout_hidden_channels,
+)
 from ssl_distill_comparison import (
     DEFAULT_DROP_FIELD_NAMES,
     RunConfig,
@@ -31,7 +37,11 @@ from ssl_distill_comparison import (
     resolve_layer_consistency_pairs,
     validate_stage_b_finetune_config,
 )
-from utils.data_loader_ptga_le import GNNTrafficDataset
+from utils.data_loader_ptga_le import (
+    GNNTrafficDataset,
+    build_node_roles_and_readout,
+    compile_expert_ptg_hierarchy,
+)
 from utils.dataframe_tools import protocol_tree, add_root_layer
 from utils.flow_batch_components import FlowCentricBatchSampler, aggregate_logits_by_flow_tensor
 from utils.metrics import calculate_metrics
@@ -187,6 +197,23 @@ class E2EConfig:
     phase3_stage_b_lr: Optional[float] = None
     phase3_kd_alpha: float = 0.0
     phase3_kd_temperature: float = 2.0
+    counter_mode: str = "legacy_raw"
+    numerical_mode: str = "legacy_bn"
+    ptg_root_mode: str = "legacy_global_root"
+    sink_in_readout: bool = True
+    enforce_physical_only_batch: bool = False
+    optimizer_no_decay_gates: bool = False
+    field_gate_entropy_weight: float = 0.0
+    ngi_salience_mode: str = "legacy_all_sigmoid"
+    ngi_temperature: float = 0.2
+    router_z_weight: float = 0.0
+    router_floor_weight: float = 0.0
+    router_floor_tau: float = 0.25
+    flow_readout_mode: str = "legacy_mean_logits"
+    prune_unused_field_embedders: bool = False
+    flow_loss_mode: str = "ce"
+    focal_gamma: float = 1.5
+    informative_packet_aux_weight: float = 0.0
     lambda_emb_stage_a: float = 0.3
     lambda_emb_stage_a3: float = 0.3
     lambda_emb_stage_b: float = 0.05
@@ -752,6 +779,23 @@ def build_ssl_run_cfg(cfg: E2EConfig, enable_embedding_distill: bool) -> RunConf
         enable_sink_edge_drop=cfg.enable_sink_edge_drop,
         sink_drop_prob=cfg.sink_drop_prob,
         flow_pool_mode=cfg.flow_pool_mode,
+        counter_mode=cfg.counter_mode,
+        numerical_mode=cfg.numerical_mode,
+        ptg_root_mode=cfg.ptg_root_mode,
+        sink_in_readout=cfg.sink_in_readout,
+        enforce_physical_only_batch=cfg.enforce_physical_only_batch,
+        optimizer_no_decay_gates=cfg.optimizer_no_decay_gates,
+        field_gate_entropy_weight=cfg.field_gate_entropy_weight,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        router_z_weight=cfg.router_z_weight,
+        router_floor_weight=cfg.router_floor_weight,
+        router_floor_tau=cfg.router_floor_tau,
+        flow_readout_mode=cfg.flow_readout_mode,
+        prune_unused_field_embedders=cfg.prune_unused_field_embedders,
+        flow_loss_mode=cfg.flow_loss_mode,
+        focal_gamma=cfg.focal_gamma,
+        informative_packet_aux_weight=cfg.informative_packet_aux_weight,
         enable_embedding_distill=enable_embedding_distill,
         lambda_emb_stage_a=cfg.lambda_emb_stage_a,
         lambda_emb_stage_a3=cfg.lambda_emb_stage_a3,
@@ -838,6 +882,7 @@ def build_phase3_ssl_run_cfg(cfg: E2EConfig, phase3_dir: Path) -> RunConfig:
         enable_embedding_distill=bool(cfg.enable_embedding_distill_phase3),
     )
     run_cfg.student_init_mode = str(cfg.phase3_student_init_mode)
+    run_cfg.stage_a_checkpoint_override = None
     run_cfg.init_student_metadata_path = str(
         phase3_dir / "student_init_projection_metadata.json"
     )
@@ -996,8 +1041,11 @@ def build_ptgd_from_ngi(cfg: E2EConfig, ngi_csv_path: Path, out_dir: Path) -> Tu
         real_nodes_full = sorted(list(set(expert_fields).intersection(physical_fields)))
         if not real_nodes_full:
             continue
-        ptree_full = protocol_tree(real_nodes_full, list_layers=None, logical_tree=True)
-        add_root_layer(ptree_full, mode="protocol_only")
+        ptree_full = compile_expert_ptg_hierarchy(
+            real_nodes_full,
+            backbone_mode="expert_local",
+            ptg_root_mode=cfg.ptg_root_mode,
+        )
         sub = ngi[ngi["expert_name"] == expert_name].copy()
         sub = sub[sub["feature_name"].isin(real_nodes_full)].sort_values("importance_score", ascending=False)
         topk_fields, selection_mode = select_topk_fields_with_fallback(
@@ -1035,16 +1083,26 @@ def build_ptgd_from_ngi(cfg: E2EConfig, ngi_csv_path: Path, out_dir: Path) -> Tu
         idx = {n: i for i, n in enumerate(all_nodes)}
         edge_pairs = [[idx[u], idx[v]] for (u, v) in edges if u in idx and v in idx]
         real_nodes_distilled = sorted([n for n in all_nodes if n in physical_fields])
+        node_roles, readout_indices = build_node_roles_and_readout(
+            all_nodes,
+            real_nodes_distilled,
+            virtual_sink_name=cfg.sink_name,
+            sink_in_readout=bool(cfg.sink_in_readout),
+        )
         out_graphs[expert_name] = {
             "real_nodes_distilled": real_nodes_distilled,
             "all_nodes_distilled": all_nodes,
             "field_to_node_idx_distilled": idx,
             "edge_index_distilled": edge_pairs,
+            "node_roles": node_roles,
+            "readout_node_indices": readout_indices,
             "meta": {
                 "topk_fields": topk_fields,
                 "topk_requested": int(cfg.topk_per_expert),
                 "available_real_fields": int(len(real_nodes_full)),
                 "topk_selection_mode": selection_mode,
+                "ptg_root_mode": str(cfg.ptg_root_mode),
+                "sink_in_readout": bool(cfg.sink_in_readout),
             },
         }
         full_nodes = set(ptree_full.keys())
@@ -1122,6 +1180,12 @@ def load_distilled_teacher_model(cfg: E2EConfig, train_ds: GNNTrafficDataset, nu
         dropout_rate=cfg.dropout_rate,
         expert_gate_noise_std=0.0,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        numerical_mode=cfg.numerical_mode,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        flow_readout_mode=cfg.flow_readout_mode,
+        max_packets_per_flow=cfg.flow_micro_packets_per_flow,
+        prune_unused_field_embedders=cfg.prune_unused_field_embedders,
     ).to(device)
     obj = torch.load(str(ckpt_path), map_location=device)
     state = obj.get("model_state_dict", obj) if isinstance(obj, dict) else obj
@@ -1564,8 +1628,11 @@ def compute_hidden_channel_scores(teacher: HierarchicalMoE) -> torch.Tensor:
             scores += w.view(d_teacher, heads, d_teacher).pow(2).sum(dim=(0, 1)).double()
         for _, att in _iter_gat_attention_tensors(conv2, "src") + _iter_gat_attention_tensors(conv2, "dst"):
             scores += att.detach().float().cpu().pow(2).sum(dim=(0, 1)).double()
-    scores += teacher.aggregator[0].weight.detach().float().cpu().pow(2).double()
-    scores += teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=0).double()
+    if getattr(teacher, "flow_readout_head", None) is not None:
+        scores += score_flow_readout_hidden_channels(teacher.flow_readout_head)
+    elif getattr(teacher, "aggregator", None) is not None:
+        scores += teacher.aggregator[0].weight.detach().float().cpu().pow(2).double()
+        scores += teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=0).double()
     return scores
 
 
@@ -1658,18 +1725,28 @@ def initialize_lite_from_distilled(
         student.gating_network[2].weight.copy_(teacher.gating_network[2].weight[:, gate_hidden_idx_device])
         student.gating_network[2].bias.copy_(teacher.gating_network[2].bias)
 
-        agg_hidden_idx = _topk_indices(
-            teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=1)
-            + teacher.aggregator[4].weight.detach().float().cpu().pow(2).sum(dim=0),
-            int(student.aggregator[1].out_features),
-        )
-        agg_hidden_idx_device = agg_hidden_idx.to(parameter_device)
-        student.aggregator[0].weight.copy_(teacher.aggregator[0].weight[hidden_idx_device])
-        student.aggregator[0].bias.copy_(teacher.aggregator[0].bias[hidden_idx_device])
-        student.aggregator[1].weight.copy_(teacher.aggregator[1].weight[agg_hidden_idx_device][:, hidden_idx_device])
-        student.aggregator[1].bias.copy_(teacher.aggregator[1].bias[agg_hidden_idx_device])
-        student.aggregator[4].weight.copy_(teacher.aggregator[4].weight[:, agg_hidden_idx_device])
-        student.aggregator[4].bias.copy_(teacher.aggregator[4].bias)
+        selected_flow_pool: List[int] = []
+        selected_agg_hidden: List[int] = []
+        if getattr(student, "flow_readout_head", None) is not None and getattr(teacher, "flow_readout_head", None) is not None:
+            selected_flow_pool = project_flow_readout_head(
+                student.flow_readout_head,
+                teacher.flow_readout_head,
+                hidden_idx,
+            )
+        elif getattr(student, "aggregator", None) is not None and getattr(teacher, "aggregator", None) is not None:
+            agg_hidden_idx = _topk_indices(
+                teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=1)
+                + teacher.aggregator[4].weight.detach().float().cpu().pow(2).sum(dim=0),
+                int(student.aggregator[1].out_features),
+            )
+            agg_hidden_idx_device = agg_hidden_idx.to(parameter_device)
+            student.aggregator[0].weight.copy_(teacher.aggregator[0].weight[hidden_idx_device])
+            student.aggregator[0].bias.copy_(teacher.aggregator[0].bias[hidden_idx_device])
+            student.aggregator[1].weight.copy_(teacher.aggregator[1].weight[agg_hidden_idx_device][:, hidden_idx_device])
+            student.aggregator[1].bias.copy_(teacher.aggregator[1].bias[agg_hidden_idx_device])
+            student.aggregator[4].weight.copy_(teacher.aggregator[4].weight[:, agg_hidden_idx_device])
+            student.aggregator[4].bias.copy_(teacher.aggregator[4].bias)
+            selected_agg_hidden = [int(x) for x in agg_hidden_idx.tolist()]
         initialize_joint_projectors_from_channel_map(projector, hidden_idx)
 
     return {
@@ -1679,7 +1756,8 @@ def initialize_lite_from_distilled(
         "selected_hidden_channels": [int(x) for x in hidden_idx.tolist()],
         "hidden_channel_scores": [float(x) for x in hidden_scores.tolist()],
         "selected_gate_hidden_channels": [int(x) for x in gate_hidden_idx.tolist()],
-        "selected_aggregator_hidden_channels": [int(x) for x in agg_hidden_idx.tolist()],
+        "selected_aggregator_hidden_channels": selected_agg_hidden,
+        "selected_flow_pool_channels": selected_flow_pool,
     }
 
 
@@ -1703,6 +1781,12 @@ def build_lite_joint_student(
         dropout_rate=cfg.dropout_rate,
         expert_gate_noise_std=0.0,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        numerical_mode=cfg.numerical_mode,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        flow_readout_mode=cfg.flow_readout_mode,
+        max_packets_per_flow=cfg.flow_micro_packets_per_flow,
+        prune_unused_field_embedders=cfg.prune_unused_field_embedders,
     ).to(device)
 
 
@@ -1790,8 +1874,21 @@ def train_lite_joint_l1(
     if mode == "head_only":
         for parameter in student.experts.parameters():
             parameter.requires_grad = False
-    trainable = [parameter for parameter in student.parameters() if parameter.requires_grad]
-    optimizer = optim.AdamW(trainable, lr=cfg.lite_joint_l1_lr, weight_decay=cfg.lite_joint_weight_decay)
+        for parameter in student.shared_field_embedder.parameters():
+            parameter.requires_grad = False
+    if cfg.optimizer_no_decay_gates:
+        trainable_named = [(n, p) for n, p in student.named_parameters() if p.requires_grad]
+        l1_groups = build_stabilized_adamw_groups(
+            trainable_named,
+            base_lr=cfg.lite_joint_l1_lr,
+            weight_decay=cfg.lite_joint_weight_decay,
+            no_decay_gates=True,
+            router_lr_multiplier=cfg.stage_b_gate_lr_multiplier,
+        )
+        optimizer = optim.AdamW(l1_groups)
+    else:
+        trainable = [parameter for parameter in student.parameters() if parameter.requires_grad]
+        optimizer = optim.AdamW(trainable, lr=cfg.lite_joint_l1_lr, weight_decay=cfg.lite_joint_weight_decay)
     best_val = -1.0
     best_epoch = None
     best_state = None
@@ -1854,11 +1951,33 @@ def train_lite_joint_l2(
 ) -> Dict[str, Any]:
     for parameter in student.parameters():
         parameter.requires_grad = True
-    optimizer = optim.AdamW(
-        list(student.parameters()) + list(projector.parameters()),
-        lr=cfg.lite_joint_l2_lr,
-        weight_decay=cfg.lite_joint_weight_decay,
-    )
+    if cfg.optimizer_no_decay_gates:
+        named_l2 = list(student.named_parameters()) + [
+            (f"projector.{n}", p) for n, p in projector.named_parameters()
+        ]
+        l2_groups = build_stabilized_adamw_groups(
+            named_l2,
+            base_lr=cfg.lite_joint_l2_lr,
+            weight_decay=cfg.lite_joint_weight_decay,
+            no_decay_gates=True,
+            router_lr_multiplier=cfg.stage_b_gate_lr_multiplier,
+        )
+        optimizer = optim.AdamW(l2_groups)
+    else:
+        optimizer = optim.AdamW(
+            list(student.parameters()) + list(projector.parameters()),
+            lr=cfg.lite_joint_l2_lr,
+            weight_decay=cfg.lite_joint_weight_decay,
+        )
+    lite_criterion: Optional[nn.Module] = None
+    if str(cfg.flow_loss_mode).strip().lower() == "class_balanced_focal":
+        ds_obj = getattr(train_loader, "dataset", None)
+        alpha_l2 = (
+            ClassBalancedFocalLoss.compute_alpha_from_flow_labels(ds_obj.flow_ids, ds_obj.labels, num_classes)
+            if ds_obj is not None and hasattr(ds_obj, "flow_ids") and hasattr(ds_obj, "labels")
+            else None
+        )
+        lite_criterion = ClassBalancedFocalLoss(alpha=alpha_l2, gamma=float(cfg.focal_gamma)).to(device)
     best_val = -1.0
     best_epoch = None
     best_student_state = None
@@ -1884,14 +2003,14 @@ def train_lite_joint_l2(
                 with torch.no_grad():
                     logits_t, expert_t = unpack_logits_and_experts(teacher, batch)
             else:
-                logits_s, _ = student(batch)
+                logits_s, step_gates = student(batch)
                 with torch.no_grad():
                     logits_t, _ = teacher(batch)
             flow_s, flow_labels, _ = aggregate_logits_by_flow_tensor(logits_s, labels, flow_ids, num_classes, method="mean_logits")
             flow_t, _, _ = aggregate_logits_by_flow_tensor(logits_t, labels, flow_ids, num_classes, method="mean_logits")
             if flow_s.size(0) == 0:
                 continue
-            ce = F.cross_entropy(flow_s, flow_labels)
+            ce = lite_criterion(flow_s, flow_labels) if lite_criterion is not None else F.cross_entropy(flow_s, flow_labels)
             kd = kd_kl(flow_s, flow_t.detach(), cfg.lite_joint_kd_temperature)
             emb = (
                 embedding_kd_loss(expert_s, expert_t, projector, normalize=cfg.lite_joint_normalize_embeddings)
@@ -1899,6 +2018,24 @@ def train_lite_joint_l2(
                 else torch.zeros((), device=ce.device, dtype=ce.dtype)
             )
             loss = (1.0 - float(cfg.lite_joint_kd_alpha)) * ce + float(cfg.lite_joint_kd_alpha) * kd + float(lambda_emb) * emb
+            if float(cfg.informative_packet_aux_weight) > 0.0 and hasattr(student, "compute_informative_packet_aux_loss"):
+                loss = loss + float(cfg.informative_packet_aux_weight) * student.compute_informative_packet_aux_loss(
+                    labels,
+                    batch.get("informative_mask"),
+                    loss_fn=lite_criterion,
+                )
+            if (float(cfg.router_z_weight) > 0.0 or float(cfg.router_floor_weight) > 0.0) and hasattr(
+                student, "compute_router_anticollapse_loss"
+            ):
+                loss = loss + student.compute_router_anticollapse_loss(
+                    z_weight=float(cfg.router_z_weight),
+                    floor_weight=float(cfg.router_floor_weight),
+                    floor_tau=float(cfg.router_floor_tau),
+                )
+            if float(cfg.field_gate_entropy_weight) > 0.0 and float(lambda_emb) <= 0.0 and hasattr(
+                student, "compute_field_gate_entropy"
+            ):
+                loss = loss + float(cfg.field_gate_entropy_weight) * student.compute_field_gate_entropy(step_gates)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(list(student.parameters()) + list(projector.parameters()), max_norm=1.0)

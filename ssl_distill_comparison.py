@@ -27,8 +27,19 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from models.ProtocolTreeGAttention_le import HierarchicalMoE
-from utils.data_loader_ptga_le import GNNTrafficDataset
+from models.ProtocolTreeGAttention_le import (
+    ClassBalancedFocalLoss,
+    HierarchicalMoE,
+    build_stabilized_adamw_groups,
+    is_no_weight_decay_parameter,
+    project_flow_readout_head,
+    score_flow_readout_hidden_channels,
+)
+from utils.data_loader_ptga_le import (
+    GNNTrafficDataset,
+    build_node_roles_and_readout,
+    compile_expert_ptg_hierarchy,
+)
 from utils.dataframe_tools import protocol_tree, add_root_layer
 from utils.flow_batch_components import (
     FlowCentricBatchSampler,
@@ -538,20 +549,24 @@ def _augment_edge_index_with_virtual_sink(
 
 def build_full_expert_graphs_for_flops(dataset: GNNTrafficDataset) -> Dict[str, Dict]:
     graphs: Dict[str, Dict] = {}
+    ptg_root_mode = str(getattr(dataset, "ptg_root_mode", "legacy_global_root"))
+    sink_in_readout = bool(getattr(dataset, "sink_in_readout", True))
+    enforce_phys = bool(getattr(dataset, "enforce_physical_only_batch", False))
     for name, expert_fields in dataset.expert_definitions.items():
         real_nodes_for_expert = sorted(list(expert_fields.intersection(dataset.physical_fields)))
         if not real_nodes_for_expert:
             continue
 
-        if dataset.backbone_mode == "expert_local":
-            ptree = protocol_tree(real_nodes_for_expert, list_layers=None, logical_tree=True)
-        else:
-            ptree = protocol_tree(real_nodes_for_expert, list_layers=["eth", "ip", "tcp", "tls"], logical_tree=True)
-        add_root_layer(ptree, mode="protocol_only")
+        ptree = compile_expert_ptg_hierarchy(
+            real_nodes_for_expert,
+            backbone_mode=dataset.backbone_mode,
+            ptg_root_mode=ptg_root_mode,
+        )
 
         ptree_nodes = set(ptree.keys())
         for children in ptree.values():
             ptree_nodes.update(children)
+        ptree_nodes.update(real_nodes_for_expert)
         ptree_nodes.discard("statistics")
         if dataset.enable_virtual_sink:
             ptree_nodes.add(dataset.virtual_sink_name)
@@ -566,12 +581,21 @@ def build_full_expert_graphs_for_flops(dataset: GNNTrafficDataset) -> Dict[str, 
                 all_nodes=all_nodes_for_expert,
                 sink_name=dataset.virtual_sink_name,
             )
+        node_roles, readout_indices = build_node_roles_and_readout(
+            all_nodes_for_expert,
+            real_nodes_for_expert,
+            virtual_sink_name=dataset.virtual_sink_name,
+            sink_in_readout=sink_in_readout,
+        )
 
         graphs[name] = {
             "real_nodes": real_nodes_for_expert,
             "all_nodes": all_nodes_for_expert,
             "field_to_node_idx": field_to_node_idx,
             "edge_index": edge_index,
+            "node_roles": node_roles,
+            "readout_node_indices": readout_indices,
+            "enforce_node_roles": enforce_phys,
         }
     return graphs
 
@@ -749,8 +773,11 @@ def compute_hidden_channel_scores_for_projection(model: HierarchicalMoE) -> torc
                 scores += w.view(d, heads, d).pow(2).sum(dim=(0, 1)).double()
         for _, att in _iter_gat_attention_tensors(conv2, "src") + _iter_gat_attention_tensors(conv2, "dst"):
             scores += att.detach().float().cpu().pow(2).sum(dim=(0, 1)).double()
-    scores += model.aggregator[0].weight.detach().float().cpu().pow(2).double()
-    scores += model.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=0).double()
+    if getattr(model, "flow_readout_head", None) is not None:
+        scores += score_flow_readout_hidden_channels(model.flow_readout_head)
+    elif getattr(model, "aggregator", None) is not None:
+        scores += model.aggregator[0].weight.detach().float().cpu().pow(2).double()
+        scores += model.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=0).double()
     return scores
 
 
@@ -869,19 +896,26 @@ def initialize_distilled_from_full_channel_projection(
         else:
             meta["gating_projection_skipped"] = "teacher/student expert count mismatch"
 
-        agg_hidden_idx = _topk_indices(
-            full_teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=1)
-            + full_teacher.aggregator[4].weight.detach().float().cpu().pow(2).sum(dim=0),
-            int(student.aggregator[1].out_features),
-        )
-        agg_hidden_idx_device = agg_hidden_idx.to(device)
-        student.aggregator[0].weight.copy_(full_teacher.aggregator[0].weight[hidden_idx_device])
-        student.aggregator[0].bias.copy_(full_teacher.aggregator[0].bias[hidden_idx_device])
-        student.aggregator[1].weight.copy_(full_teacher.aggregator[1].weight[agg_hidden_idx_device][:, hidden_idx_device])
-        student.aggregator[1].bias.copy_(full_teacher.aggregator[1].bias[agg_hidden_idx_device])
-        student.aggregator[4].weight.copy_(full_teacher.aggregator[4].weight[:, agg_hidden_idx_device])
-        student.aggregator[4].bias.copy_(full_teacher.aggregator[4].bias)
-        meta["selected_aggregator_hidden_channels"] = [int(x) for x in agg_hidden_idx.tolist()]
+        if getattr(student, "flow_readout_head", None) is not None and getattr(full_teacher, "flow_readout_head", None) is not None:
+            meta["selected_flow_pool_channels"] = project_flow_readout_head(
+                student.flow_readout_head,
+                full_teacher.flow_readout_head,
+                hidden_idx,
+            )
+        elif getattr(student, "aggregator", None) is not None and getattr(full_teacher, "aggregator", None) is not None:
+            agg_hidden_idx = _topk_indices(
+                full_teacher.aggregator[1].weight.detach().float().cpu().pow(2).sum(dim=1)
+                + full_teacher.aggregator[4].weight.detach().float().cpu().pow(2).sum(dim=0),
+                int(student.aggregator[1].out_features),
+            )
+            agg_hidden_idx_device = agg_hidden_idx.to(device)
+            student.aggregator[0].weight.copy_(full_teacher.aggregator[0].weight[hidden_idx_device])
+            student.aggregator[0].bias.copy_(full_teacher.aggregator[0].bias[hidden_idx_device])
+            student.aggregator[1].weight.copy_(full_teacher.aggregator[1].weight[agg_hidden_idx_device][:, hidden_idx_device])
+            student.aggregator[1].bias.copy_(full_teacher.aggregator[1].bias[agg_hidden_idx_device])
+            student.aggregator[4].weight.copy_(full_teacher.aggregator[4].weight[:, agg_hidden_idx_device])
+            student.aggregator[4].bias.copy_(full_teacher.aggregator[4].bias)
+            meta["selected_aggregator_hidden_channels"] = [int(x) for x in agg_hidden_idx.tolist()]
 
     return meta
 
@@ -906,10 +940,22 @@ def build_full_teacher_for_projection(
         dropout_rate=cfg.dropout_rate,
         expert_gate_noise_std=0.0,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        numerical_mode=cfg.numerical_mode,
+        ngi_salience_mode=cfg.ngi_salience_mode,
+        ngi_temperature=cfg.ngi_temperature,
+        flow_readout_mode=cfg.flow_readout_mode,
+        max_packets_per_flow=cfg.flow_micro_packets_per_flow,
+        prune_unused_field_embedders=bool(getattr(cfg, "prune_unused_field_embedders", False)),
     ).to(device)
     obj = torch.load(ckpt_path, map_location=device)
     state = obj.get("model_state_dict", obj) if isinstance(obj, dict) else obj
-    teacher.load_state_dict(state, strict=True)
+    target_keys = set(teacher.state_dict().keys())
+    filtered_state = {
+        k: v
+        for k, v in state.items()
+        if (k in target_keys or ".embedding_layers." not in k)
+    }
+    teacher.load_state_dict(filtered_state, strict=True)
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad = False
@@ -946,7 +992,7 @@ def parameter_group_name(parameter_name: str) -> str:
         return "shared_embedding"
     if parts[0] == "gating_network":
         return "moe_gating"
-    if parts[0] == "aggregator":
+    if parts[0] in {"aggregator", "flow_readout_head"}:
         return "classifier"
     if parts[0] in {"flow_stats_embedder", "flow_output_norm"}:
         return "flow_features"
@@ -1241,6 +1287,7 @@ def build_stage_b_optimizer(
     projector: Optional[nn.Module] = None,
     optimizer_impl: str = "adamw",
     device: Optional[torch.device] = None,
+    no_decay_gates: bool = False,
 ) -> Tuple[optim.AdamW, Dict[str, Dict[str, Any]], Dict[str, List[nn.Parameter]]]:
     """Build audited AdamW groups without changing the default update equation."""
 
@@ -1275,14 +1322,40 @@ def build_stage_b_optimizer(
     metadata: Dict[str, Dict[str, Any]] = {}
     for group in STAGE_B_OPTIMIZER_GROUPS:
         parameters = buckets[group]
-        optimizer_groups.append(
-            {
-                "params": parameters,
-                "lr": lr_by_group[group],
-                "weight_decay": float(weight_decay),
-                "stage_b_group_name": group,
-            }
-        )
+        if no_decay_gates:
+            decay_params = [
+                p for n, p in zip(names[group], parameters) if not is_no_weight_decay_parameter(n, p)
+            ]
+            no_decay_params = [
+                p for n, p in zip(names[group], parameters) if is_no_weight_decay_parameter(n, p)
+            ]
+            if decay_params:
+                optimizer_groups.append(
+                    {
+                        "params": decay_params,
+                        "lr": lr_by_group[group],
+                        "weight_decay": float(weight_decay),
+                        "stage_b_group_name": group,
+                    }
+                )
+            if no_decay_params:
+                optimizer_groups.append(
+                    {
+                        "params": no_decay_params,
+                        "lr": lr_by_group[group],
+                        "weight_decay": 0.0,
+                        "stage_b_group_name": group,
+                    }
+                )
+        else:
+            optimizer_groups.append(
+                {
+                    "params": parameters,
+                    "lr": lr_by_group[group],
+                    "weight_decay": float(weight_decay),
+                    "stage_b_group_name": group,
+                }
+            )
         metadata[group] = {
             "parameter_count": int(sum(parameter.numel() for parameter in parameters)),
             "parameter_tensor_count": len(parameters),
@@ -2405,6 +2478,7 @@ def train_ssl_stage_a(
     profile_warmup_steps: int = 0,
     profile_measured_steps: int = 0,
     augmentation_copy_mode: str = "full",
+    no_decay_gates: bool = False,
 ) -> Dict[str, Any]:
     if augmentation_copy_mode not in {"full", "selective"}:
         raise ValueError("augmentation_copy_mode must be full or selective")
@@ -2579,16 +2653,33 @@ def train_ssl_stage_a(
         "gradient_accumulation_steps": int(gradient_accumulation_steps),
     }
     effective_metadata["stage_a_resume_contract"] = resume_contract
-    params = list(model.parameters())
-    if projector is not None:
-        params += list(projector.parameters())
-    optimizer = build_adamw(
-        params,
-        lr=lr,
-        weight_decay=weight_decay,
-        implementation=optimizer_impl,
-        device=device,
-    )
+    if no_decay_gates:
+        named_all = list(model.named_parameters())
+        if projector is not None:
+            named_all += [(f"projector.{n}", p) for n, p in projector.named_parameters()]
+        stage_a_groups = build_stabilized_adamw_groups(
+            named_all,
+            base_lr=lr,
+            weight_decay=weight_decay,
+            no_decay_gates=True,
+        )
+        optimizer = build_adamw(
+            stage_a_groups,
+            implementation=optimizer_impl,
+            device=device,
+        )
+        params = [p for g in optimizer.param_groups for p in g["params"]]
+    else:
+        params = list(model.parameters())
+        if projector is not None:
+            params += list(projector.parameters())
+        optimizer = build_adamw(
+            params,
+            lr=lr,
+            weight_decay=weight_decay,
+            implementation=optimizer_impl,
+            device=device,
+        )
     best_state = None
     best_projector_state = None
     best_val_f1 = -1.0
@@ -3688,6 +3779,15 @@ def train_supervised_flow_stage_b(
     profile_measured_steps: int = 0,
     kd_alpha: float = 0.0,
     kd_temperature: float = 2.0,
+    no_decay_gates: bool = False,
+    field_gate_entropy_weight: float = 0.0,
+    router_z_weight: float = 0.0,
+    router_floor_weight: float = 0.0,
+    router_floor_tau: float = 0.25,
+    flow_loss_mode: str = "ce",
+    focal_gamma: float = 1.5,
+    class_alpha: Optional[torch.Tensor] = None,
+    informative_packet_aux_weight: float = 0.0,
 ) -> Dict[str, Any]:
     if not np.isfinite(float(kd_alpha)) or not (0.0 <= float(kd_alpha) <= 1.0):
         raise ValueError("kd_alpha must be finite and in [0.0, 1.0]")
@@ -3797,8 +3897,19 @@ def train_supervised_flow_stage_b(
             projector=projector,
             optimizer_impl=optimizer_impl,
             device=device,
+            no_decay_gates=bool(no_decay_gates),
         )
     )
+    flow_loss_mode_norm = str(flow_loss_mode).strip().lower()
+    if flow_loss_mode_norm == "class_balanced_focal":
+        supervised_criterion: Optional[nn.Module] = ClassBalancedFocalLoss(
+            alpha=class_alpha,
+            gamma=float(focal_gamma),
+        ).to(device)
+    elif flow_loss_mode_norm == "ce":
+        supervised_criterion = None
+    else:
+        raise ValueError(f"Unsupported flow_loss_mode: {flow_loss_mode!r}")
     params = [
         parameter
         for group in optimizer.param_groups
@@ -3890,7 +4001,7 @@ def train_supervised_flow_stage_b(
             need_moe_details = tcp_anchor_enabled or route_anchor_enabled
             if need_embedding_distill and need_moe_details:
                 try:
-                    logits, _, student_exp, moe_details = model(
+                    logits, step_gates, student_exp, moe_details = model(
                         batch,
                         return_expert_embeddings=True,
                         return_moe_details=True,
@@ -3901,18 +4012,18 @@ def train_supervised_flow_stage_b(
                         "return_moe_details (SparseHierarchicalMoE)"
                     ) from exc
             elif need_embedding_distill:
-                logits, _, student_exp = model(batch, return_expert_embeddings=True)
+                logits, step_gates, student_exp = model(batch, return_expert_embeddings=True)
                 moe_details = None
             elif need_moe_details:
                 try:
-                    logits, _, moe_details = model(batch, return_moe_details=True)
+                    logits, step_gates, moe_details = model(batch, return_moe_details=True)
                 except TypeError as exc:
                     raise RuntimeError(
                         "Stage B routing regularization requires a model that supports "
                         "return_moe_details (SparseHierarchicalMoE)"
                     ) from exc
             else:
-                logits, _ = model(batch, return_expert_embeddings=False)
+                logits, step_gates = model(batch, return_expert_embeddings=False)
                 moe_details = None
             cuda_timer.mark("forward")
             flow_logits, flow_labels, _ = aggregate_logits_by_flow_tensor(
@@ -3926,7 +4037,11 @@ def train_supervised_flow_stage_b(
                 loader_wait_started_at = time.perf_counter()
                 continue
 
-            loss_ce = F.cross_entropy(flow_logits, flow_labels)
+            loss_ce = (
+                supervised_criterion(flow_logits, flow_labels)
+                if supervised_criterion is not None
+                else F.cross_entropy(flow_logits, flow_labels)
+            )
             teacher_logits = None
             if need_logits_kd or need_embedding_distill:
                 if teacher_collate_fn is not None and "__indices__" in batch:
@@ -4030,6 +4145,25 @@ def train_supervised_flow_stage_b(
             if need_embedding_distill and teacher_exp is not None:
                 loss_emb = embedding_distill_loss_mse(student_exp, teacher_exp, projector=projector)
                 loss = loss + float(lambda_emb) * loss_emb
+            if float(informative_packet_aux_weight) > 0.0 and hasattr(model, "compute_informative_packet_aux_loss"):
+                loss_pkt_aux = model.compute_informative_packet_aux_loss(
+                    labels,
+                    batch.get("informative_mask"),
+                    loss_fn=supervised_criterion,
+                )
+                loss = loss + float(informative_packet_aux_weight) * loss_pkt_aux
+            if (float(router_z_weight) > 0.0 or float(router_floor_weight) > 0.0) and hasattr(
+                model, "compute_router_anticollapse_loss"
+            ):
+                loss_router_reg = model.compute_router_anticollapse_loss(
+                    z_weight=float(router_z_weight),
+                    floor_weight=float(router_floor_weight),
+                    floor_tau=float(router_floor_tau),
+                )
+                loss = loss + loss_router_reg
+            if float(field_gate_entropy_weight) > 0.0 and hasattr(model, "compute_field_gate_entropy"):
+                loss_gate_ent = model.compute_field_gate_entropy(step_gates)
+                loss = loss + float(field_gate_entropy_weight) * loss_gate_ent
             cuda_timer.mark("loss")
             should_diagnose_objectives = (
                 enable_diagnostics
@@ -4368,6 +4502,23 @@ class RunConfig:
     stage_b_record_group_drift_every_n_epochs: int = 5
     stage_b_kd_alpha: float = 0.0
     stage_b_kd_temperature: float = 2.0
+    counter_mode: str = "legacy_raw"
+    numerical_mode: str = "legacy_bn"
+    ptg_root_mode: str = "legacy_global_root"
+    sink_in_readout: bool = True
+    enforce_physical_only_batch: bool = False
+    optimizer_no_decay_gates: bool = False
+    field_gate_entropy_weight: float = 0.0
+    ngi_salience_mode: str = "legacy_all_sigmoid"
+    ngi_temperature: float = 0.2
+    router_z_weight: float = 0.0
+    router_floor_weight: float = 0.0
+    router_floor_tau: float = 0.25
+    flow_readout_mode: str = "legacy_mean_logits"
+    prune_unused_field_embedders: bool = False
+    flow_loss_mode: str = "ce"
+    focal_gamma: float = 1.5
+    informative_packet_aux_weight: float = 0.0
     temperature: float = 0.2
     lambda_inst: float = 1.0
     lambda_layer: float = 0.2
@@ -4742,6 +4893,8 @@ def run_single_experiment(
                     "validation": val_csv_path,
                     "test": test_csv_path,
                 },
+                "counter_mode": cfg.counter_mode,
+                "numerical_mode": cfg.numerical_mode,
             }
             try:
                 ready_dir = resolve_ready_store(**resolve_kwargs)
@@ -4905,7 +5058,10 @@ def run_single_experiment(
             "compact grouped dispatch with concatenated SSL views requires "
             "stage_a_concat_compact_dispatch=True"
         )
+    csv_numerical_stats: Optional[Dict[str, Dict[str, float]]] = None
+
     def make_dataset(split_name: str, dataframe, graph_spec_path: Optional[str]):
+        nonlocal csv_numerical_stats
         common = {
             "config_path": cfg.config_path,
             "vocab_path": str(vocab_path),
@@ -4918,6 +5074,11 @@ def run_single_experiment(
             "enable_virtual_sink": cfg.enable_virtual_sink,
             "virtual_sink_name": cfg.virtual_sink_name,
             "distilled_graph_spec_path": graph_spec_path,
+            "counter_mode": cfg.counter_mode,
+            "numerical_mode": cfg.numerical_mode,
+            "ptg_root_mode": cfg.ptg_root_mode,
+            "sink_in_readout": cfg.sink_in_readout,
+            "enforce_physical_only_batch": cfg.enforce_physical_only_batch,
         }
         if dataset_backend == "npz":
             return MatrixTrafficDataset(
@@ -4935,11 +5096,16 @@ def run_single_experiment(
                 compact_always_keep_experts=("ip", "tcp_core"),
                 **common,
             )
-        return GNNTrafficDataset(
+        ds = GNNTrafficDataset(
             dataframe,
             obfuscation_config=None,
+            numerical_stats=(None if split_name == "train" else csv_numerical_stats),
+            fit_packets_per_flow=cfg.flow_micro_packets_per_flow,
             **common,
         )
+        if split_name == "train" and cfg.numerical_mode == "presence_norm_v2":
+            csv_numerical_stats = dict(ds.numerical_stats)
+        return ds
 
     train_dataset = make_dataset("train", train_df, distilled_graph_spec_path)
 
@@ -5050,6 +5216,14 @@ def run_single_experiment(
     num_classes = int(max(2, len(label_to_id)))
     is_distilled_run = distilled_graph_spec_path is not None
     model_hidden_dim = cfg.student_hidden_dim if is_distilled_run else cfg.teacher_hidden_dim
+    model_v2_kwargs = {
+        "numerical_mode": cfg.numerical_mode,
+        "ngi_salience_mode": cfg.ngi_salience_mode,
+        "ngi_temperature": cfg.ngi_temperature,
+        "flow_readout_mode": cfg.flow_readout_mode,
+        "max_packets_per_flow": cfg.flow_micro_packets_per_flow,
+        "prune_unused_field_embedders": bool(getattr(cfg, "prune_unused_field_embedders", False)),
+    }
     model = HierarchicalMoE(
         config_path=cfg.config_path,
         vocab_path=str(vocab_path),
@@ -5062,6 +5236,7 @@ def run_single_experiment(
         dropout_rate=cfg.dropout_rate,
         expert_gate_noise_std=0.0,
         ssl_mask_semantics=cfg.ssl_mask_semantics,
+        **model_v2_kwargs,
     ).to(device)
 
     student_init_metadata: Optional[Dict[str, Any]] = None
@@ -5133,9 +5308,15 @@ def run_single_experiment(
                 dropout_rate=cfg.dropout_rate,
                 expert_gate_noise_std=0.0,
                 ssl_mask_semantics=cfg.ssl_mask_semantics,
+                **model_v2_kwargs,
             ).to(device)
             obj_a = torch.load(teacher_stage_a_ckpt, map_location=device)
-            teacher_model_a.load_state_dict(obj_a.get("model_state_dict", obj_a), strict=True)
+            raw_a = obj_a.get("model_state_dict", obj_a)
+            keys_a = set(teacher_model_a.state_dict().keys())
+            teacher_model_a.load_state_dict(
+                {k: v for k, v in raw_a.items() if (k in keys_a or ".embedding_layers." not in k)},
+                strict=True,
+            )
             teacher_model_a.eval()
             for p in teacher_model_a.parameters():
                 p.requires_grad = False
@@ -5154,9 +5335,15 @@ def run_single_experiment(
                 dropout_rate=cfg.dropout_rate,
                 expert_gate_noise_std=0.0,
                 ssl_mask_semantics=cfg.ssl_mask_semantics,
+                **model_v2_kwargs,
             ).to(device)
             obj_b = torch.load(teacher_stage_b_ckpt, map_location=device)
-            teacher_model_b.load_state_dict(obj_b.get("model_state_dict", obj_b), strict=True)
+            raw_b = obj_b.get("model_state_dict", obj_b)
+            keys_b = set(teacher_model_b.state_dict().keys())
+            teacher_model_b.load_state_dict(
+                {k: v for k, v in raw_b.items() if (k in keys_b or ".embedding_layers." not in k)},
+                strict=True,
+            )
             teacher_model_b.eval()
             for p in teacher_model_b.parameters():
                 p.requires_grad = False
@@ -5221,6 +5408,7 @@ def run_single_experiment(
         "profile_warmup_steps": cfg.stage_a_profile_warmup_steps,
         "profile_measured_steps": cfg.stage_a_profile_measured_steps,
         "augmentation_copy_mode": cfg.stage_a_augmentation_copy_mode,
+        "no_decay_gates": cfg.optimizer_no_decay_gates,
     }
 
     if external_stage_a_checkpoint is not None:
@@ -5268,9 +5456,18 @@ def run_single_experiment(
                 "Stage A checkpoint override is incompatible with current config: "
                 + ", ".join(mismatches)
             )
-        model.load_state_dict(external_state, strict=True)
-        shutil.copy2(external_stage_a_checkpoint, stage_a_selected_ckpt)
-        external_state_hash = state_dict_sha256(external_state)
+        keys_m = set(model.state_dict().keys())
+        filtered_ext = {
+            k: v
+            for k, v in external_state.items()
+            if (k in keys_m or ".embedding_layers." not in k)
+        }
+        model.load_state_dict(filtered_ext, strict=True)
+        torch.save(
+            {**external_payload, "model_state_dict": model.state_dict()},
+            stage_a_selected_ckpt,
+        )
+        external_state_hash = state_dict_sha256(model.state_dict())
         external_audit = {
             "selection_policy": "external_frozen_checkpoint",
             "selected_epoch": external_payload.get("epoch"),
@@ -5615,6 +5812,13 @@ def run_single_experiment(
         encoding="utf-8",
     )
     stage_a_info["selection_audit"] = selection_audit
+    class_alpha_tensor: Optional[torch.Tensor] = None
+    if str(cfg.flow_loss_mode).strip().lower() == "class_balanced_focal":
+        class_alpha_tensor = ClassBalancedFocalLoss.compute_alpha_from_flow_labels(
+            train_dataset.flow_ids,
+            train_dataset.labels,
+            num_classes,
+        )
     stage_b_info = train_supervised_flow_stage_b(
         model=model,
         train_loader=train_loader,
@@ -5673,6 +5877,15 @@ def run_single_experiment(
         profile_measured_steps=cfg.stage_b_profile_measured_steps,
         kd_alpha=(cfg.stage_b_kd_alpha if is_distilled_run else 0.0),
         kd_temperature=cfg.stage_b_kd_temperature,
+        no_decay_gates=cfg.optimizer_no_decay_gates,
+        field_gate_entropy_weight=cfg.field_gate_entropy_weight,
+        router_z_weight=cfg.router_z_weight,
+        router_floor_weight=cfg.router_floor_weight,
+        router_floor_tau=cfg.router_floor_tau,
+        flow_loss_mode=cfg.flow_loss_mode,
+        focal_gamma=cfg.focal_gamma,
+        class_alpha=class_alpha_tensor,
+        informative_packet_aux_weight=cfg.informative_packet_aux_weight,
     )
     if stage_a_selected_parameters is not None:
         stage_b_info["parameter_drift_from_stage_a"] = relative_parameter_drift(
@@ -5805,9 +6018,10 @@ def run_single_experiment(
             for expert_name, expert_df in importance_reports_dict.items():
                 tmp = expert_df.copy()
                 tmp["expert_name"] = expert_name
-                cols = [c for c in ["expert_name", "feature_name", "importance_score"] if c in tmp.columns]
-                if set(cols) == {"expert_name", "feature_name", "importance_score"}:
-                    rows.append(tmp[["expert_name", "feature_name", "importance_score"]])
+                base_cols = ["expert_name", "feature_name", "importance_score"]
+                if set(base_cols).issubset(set(tmp.columns)):
+                    extra_cols = [c for c in tmp.columns if c not in base_cols]
+                    rows.append(tmp[base_cols + extra_cols])
             if rows:
                 ngi_df = pd.concat(rows, axis=0, ignore_index=True)
                 ngi_csv_path = exp_dir / f"{cfg.dataset_name}_ssl_feature_importance_report.csv"

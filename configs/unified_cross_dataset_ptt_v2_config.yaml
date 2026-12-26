@@ -1,0 +1,228 @@
+schema_version: 2
+profile_id: PTT-v2-Unified
+status: recommended_ptt_v2_default
+purpose: >-
+  Locked PTT-v2 cross-dataset configuration upgrading PTT-Full, PTT-Distilled, and PTT-Lite
+  with PTGAMoEv2 improvements: (M1) SII-free causal flow-relative counters, BatchNorm-free
+  presence-aware numerical embedding, and explicit-token SSL masking; (M2) expert-subtree-rooted
+  PTG compilation, non-readout virtual sink, zero-dummy physical-only PyG batching, and active-only
+  field-embedder pruning; (M3) physical-only temperature-normalized NGI salience, zero-weight-decay
+  gate parameter groups, and presence-conditional sparse router anti-collapse regularization;
+  and (M4) width-projectable 5-view direction & informative-packet-aware flow readout with
+  Class-Balanced Focal Loss.
+
+paths:
+  data_root: ./data/processed
+  model_ready_cache_root: ./data/processed/model_ready_cache_v2
+  views_root: ./data/processed/reports
+  output_root: ./outputs_ptt_v2
+  field_config_path: ./Data/fields_embedding_configs_v1.yaml
+  field_contract_path: ./Data/pcap_field_contract_tls_core_v3.yaml
+
+model:
+  view: D2
+  enabled_layers:
+    - ip
+    - tcp
+    - tls
+  active_experts:
+    - ip
+    - tcp_core
+    - tcp_options
+    - tls_handshake
+    - tls_record
+  enable_virtual_sink: true
+  sink_name: __VIRTUAL_SINK__
+  use_ip_address: false
+  use_mac_address: false
+  use_port: false
+  excluded_protocol_groups:
+    - tls_x509
+  flow_pool_mode: max
+  ptg_root_mode: expert_subtree_root_v2
+  sink_in_readout: false
+  enforce_physical_only_batch: true
+  flow_readout_mode: direction_5view_v2
+  prune_unused_field_embedders: true
+
+fields:
+  common_drop_fields:
+    - tls.handshake.extensions_server_name
+    - tls.x509af.version
+    - tls.x509af.algorithm.id
+    - tls.x509if.oid
+    - tls.x509sat.printableString
+    - tls.x509af.notBefore
+    - tls.x509af.notAfter
+    - tls.x509ce.KeyUsage.digitalSignature
+    - tls.x509ce.KeyUsage.keyCertSign
+    - tls.x509ce.KeyUsage.cRLSign
+  dataset_drop_fields:
+    cstnet_tls_1.3_tls_core_v2:
+      - ip.id
+    cstnet_tls_1.3:
+      - ip.id
+    CipherSpectrum_tls_core_v2: []
+    CipherSpectrum: []
+  note: >-
+    CSTNET drops ip.id to prevent sequential IPID shortcut leakage; CipherSpectrum
+    retains ip.id (or normalizes it via flow_relative_v2) for formal comparability.
+
+stage_a:
+  epochs: 100
+  selection_policy: fixed_last
+  ssl_objective_version: ssl_fixed_last_flow_presence_v3
+  ssl_objective:
+    mask_semantics: explicit_token
+    mask_ratio: 0.30
+    enable_sink_edge_drop: true
+    sink_drop_prob: 0.10
+    temperature: 0.2
+    instance_weight: 1.0
+    layer_consistency_mode: flow_presence
+    layer_pairs:
+      - experts: [tcp_core, tls_record]
+        weight: 0.2
+        min_valid_flows: 2
+        presence_scope: independent_flow
+        loss_mode: flow_nt_xent
+        weight_schedule: constant
+        warmup_epochs: 1
+  warmup_epochs_self: 1
+  warmup_epochs_proj: 1
+  joint_distill_epochs: 1
+  training_precision: bf16
+  optimizer_impl: adamw
+  learning_rate: 0.001
+  stage_a2_lr_factor: 0.05
+  weight_decay: 0.0001
+  concat_ssl_views: false
+  concat_compact_dispatch: false
+  compact_grouped_dispatch: false
+
+stage_b:
+  epochs: 100
+  eval_every_n_epochs: 1
+  optimizer_impl: adamw
+  learning_rate: 0.0005
+  weight_decay: 0.0001
+  optimizer_no_decay_gates: true
+  gate_lr_multiplier: 0.4
+  field_gate_entropy_weight: 0.00002
+  router_z_weight: 0.005
+  router_floor_weight: 0.20
+  router_floor_tau: 0.25
+  flow_loss_mode: class_balanced_focal
+  focal_gamma: 1.5
+  informative_packet_aux_weight: 0.25
+  effective_flow_logit_aggregation: mean_logits
+
+compression:
+  topk_per_expert: 5
+  plusk_backbone_ancestors: true
+  remove_root: true
+  keep_sink: true
+  ngi_salience_mode: physical_temp_ngi_v2
+  ngi_temperature: 0.2
+  teacher_hidden_dim: 128
+  student_hidden_dim: 32
+  num_heads: 4
+  dropout_rate: 0.1
+  phase3_student_init_mode: full_channel_projection
+  enable_embedding_distill_phase3: false
+  phase3_stage_a_epochs: 0
+  phase3_head_gate_warmup_epochs: 0
+  phase3_kd_alpha: 0.0
+  phase3_kd_temperature: 2.0
+  lite:
+    phase_mode: joint_kd
+    d_lite: 20
+    d_lite_candidates: [20]
+    lambda_emb: 0.0
+    lambda_emb_candidates: [0.0]
+    student_init_mode: distilled_channel_projection
+    normalize_embeddings: false
+    l1_mode: head_only
+    l1_epochs: 3
+    l1_lr: 0.0005
+    l1_use_logits_kd: false
+    l1_kd_alpha: 0.10
+    l2_epochs: 100
+    l2_lr: 0.0004
+    kd_temperature: 2.0
+    default_kd_alpha: 0.50
+    dataset_kd_alpha:
+      cstnet_tls_1.3_tls_core_v2: 0.50
+      cstnet_tls_1.3: 0.50
+      CipherSpectrum_tls_core_v2: 0.25
+      CipherSpectrum: 0.25
+    weight_decay: 0.0001
+
+sparse_execution:
+  mask_mode: presence_mask
+  dispatch_mode: grouped
+  renormalize_weights: false
+  always_keep_experts:
+    - ip
+    - tcp_core
+  collect_runtime_stats_train: false
+  collect_runtime_stats_eval: true
+  collect_runtime_stats_cpu_bench: false
+
+data:
+  backend: npz
+  cache_policy: require
+  packet_selection_policy: first_n
+  counter_mode: flow_relative_v2
+  numerical_mode: presence_norm_v2
+  require_data_quality_audit: true
+  flow_centric_batching: true
+  packets_per_flow: 32
+  flows_per_batch: 32
+  dynamic_flow_working_set: true
+  target_packets_per_device_batch: 1024
+  target_effective_flows_per_update: 32
+  min_physical_flows_per_batch: 2
+  physical_flows_formula: max(2, min(32, floor(1024 / packets_per_flow)))
+  num_workers: 2
+  persistent_workers: true
+  prefetch_factor: 2
+
+runtime:
+  seeds: [42, 43, 44]
+  default_seed: 42
+  deterministic_algorithms: false
+  collect_sparse_runtime_stats: false
+  stage_a_empty_cache_every_n_epochs: 1
+  stage_a_checkpoint_every_n_epochs: 1
+  stage_a_keep_recent_checkpoints: 2
+  stage_a_telemetry_every_n_epochs: 5
+  stage_a_telemetry_batches_per_epoch: 1
+  stage_a_profile_warmup_steps: 50
+  stage_a_profile_measured_steps: 200
+  memory_guard:
+    enabled: true
+    reserved_limit_ratio: 0.80
+    allocated_limit_ratio: 0.70
+    growth_warmup_steps: 128
+    growth_window_steps: 256
+    max_allocated_growth_bytes: 268435456
+    max_reserved_growth_bytes: 1073741824
+    post_cleanup_reserved_limit_bytes: 1073741824
+  watchdog:
+    enabled: true
+    heartbeat_every_n_steps: 10
+
+datasets:
+  cstnet_tls_1.3_tls_core_v2:
+    aliases: [cstnet_tls_1.3, cstnet]
+    root_path: ./data/processed
+    view_dir: ./data/processed/reports/cstnet_tls_1.3_tls_core_v2_ablation_views
+    matrix_config: ./configs/cstnet_tls_core_v2_experiment_matrix.yaml
+    lite_kd_alpha: 0.50
+  CipherSpectrum_tls_core_v2:
+    aliases: [CipherSpectrum, cipherspectrum]
+    root_path: ./data/processed
+    view_dir: ./data/processed/reports/CipherSpectrum_tls_core_v2_ablation_views
+    matrix_config: ./configs/cipherspectrum_tls_core_v2_experiment_matrix.yaml
+    lite_kd_alpha: 0.25
